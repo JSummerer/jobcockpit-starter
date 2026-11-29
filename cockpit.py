@@ -33,6 +33,9 @@ ROOT = Path(__file__).resolve().parent
 STATIC_FILES = {
     '/': ('static/index.html', 'text/html; charset=utf-8'),
     '/app.js': ('static/app.js', 'text/javascript; charset=utf-8'),
+    '/locale.js': ('static/locale.js', 'text/javascript; charset=utf-8'),
+    '/locale-page.js': ('static/locale-page.js', 'text/javascript; charset=utf-8'),
+    '/locale-server.js': ('static/locale-server.js', 'text/javascript; charset=utf-8'),
     '/planning.js': ('static/planning.js', 'text/javascript; charset=utf-8'),
     '/finder.js': ('static/finder.js', 'text/javascript; charset=utf-8'),
     '/style.css': ('static/style.css', 'text/css; charset=utf-8'),
@@ -433,7 +436,19 @@ def check_duplicates(matches, confirmed_duplicates=None):
         raise ValueError('Dublettenstand hat sich geändert. Erneut ohne Bestätigung prüfen.')
     return ids
 
-def create_manual(db, fields, confirmed_duplicates=None):
+def create_manual(db, fields, confirmed_duplicates=None, *, language='de'):
+    # Only the initial, app-authored labels are localized. Existing records
+    # and the person's own entries are never rewritten when the UI switches.
+    if language not in ('de', 'en'):
+        raise ValueError('Nicht unterstützte Sprache')
+    if language == 'en':
+        status, availability = 'Collected', 'Unverified'
+        evidence = 'Entered manually. The posting and requirements have not been independently verified.'
+        missing_link = ' No source link provided.'
+    else:
+        status, availability = 'Gesammelt', 'Ungeprüft'
+        evidence = 'Manuell erfasst; Anzeige und Anforderungen nicht unabhängig geprüft.'
+        missing_link = ' Kein Quellenlink hinterlegt.'
     strings(fields, (*MANUAL_FIELDS, *MANUAL_OPTIONAL_RESEARCH, 'followup_on'))
     if not set(MANUAL_FIELDS) <= fields.keys():
         raise ValueError('Manuelle Erfassung benötigt die dokumentierten Grundfelder')
@@ -455,10 +470,11 @@ def create_manual(db, fields, confirmed_duplicates=None):
         research=dict.fromkeys(CSV_RESEARCH,'')
         research.update({k:fields[k] for k in ('employer','title','url','location','employment')})
         research.update({k: fields[k] for k in MANUAL_OPTIONAL_RESEARCH if k in fields})
-        research.update({'availability':'Ungeprüft','added_on':today_berlin().isoformat(),'evidence':'Manuell erfasst; Anzeige und Anforderungen nicht unabhängig geprüft.'+(' Kein Quellenlink hinterlegt.' if not fields['url'] else '')})
+        research.update({'availability':availability,'added_on':today_berlin().isoformat(),
+                         'evidence':evidence + ('' if fields['url'] else missing_link)})
         personal=dict.fromkeys(PERSONAL,'')
         personal.update({k:fields[k] for k in ('priority','notes','next_step')})
-        personal['application_status']='Gesammelt'
+        personal['application_status']=status
         personal['followup_on']=followup_on
         db.execute('INSERT INTO jobs(id,research,updated_at) VALUES (?,?,?)',(rid,dump(research),now()))
         db.execute('INSERT INTO personal(job_id,payload,updated_at) VALUES (?,?,?)',(rid,dump(personal),now()))
@@ -1191,7 +1207,8 @@ class Handler(BaseHTTPRequestHandler):
                 result['inspect_command'] = shlex.join(inspect_command)
                 result['start_url'] = f'http://127.0.0.1:{port}/'
             elif route == '/api/manual':
-                result = create_manual(self.server.db,body['fields'],body.get('confirmed_duplicates'))
+                result = create_manual(self.server.db,body['fields'],body.get('confirmed_duplicates'),
+                                       language=body.get('language','de'))
             elif route == '/api/correct-research':
                 result = correct_research(self.server.db,body['id'],body['version'],body['patch'],body['reason'],body.get('confirmed_duplicates'),body.get('review'))
             elif route == '/api/personal':

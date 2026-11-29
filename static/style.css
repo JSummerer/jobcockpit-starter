@@ -388,6 +388,8 @@ body[data-startup] .app-workspace > main { display: none; }
   .list-workplace::before, .list-conditions::before { font-size: 11px; font-weight: 600; color: var(--muted); }
   .list-workplace::before { content: "Ort & Arbeitsmodell"; }
   .list-conditions::before { content: "Konditionen"; }
+  html[lang=en] .list-workplace::before { content: "Location & work arrangement"; }
+  html[lang=en] .list-conditions::before { content: "Terms"; }
 }
 
 [data-presentation=cards] .list-pane { border: 0; background: transparent; }
@@ -1290,4 +1292,20 @@ body[data-startup] .app-workspace > main { display: none; }
 @media (max-width: 950px) {
   .snippet-workspace, .backup-workspace { grid-template-columns: minmax(0,1fr); }
   #snippet-list { max-height: min(32dvh, 280px); }
+}
+
+.language-control { display: flex; align-self: flex-start; gap: 2px; margin: auto 4px 5px; padding: 2px; border: 1px solid #526565; border-radius: 7px; }
+.language-control button { min-height: 30px; padding: 4px 9px; border: 0; background: transparent; color: var(--rail-muted); }
+.language-control button[aria-pressed=true] { background: #b8e4c9; color: #193b32; }
+.language-control button:focus-visible { outline: 2px solid #b8e4c9; outline-offset: -2px; }
+.language-short { display: none; }
+.language-control + .sidebar-inventory { margin-top: 3px; }
+@media (min-width: 801px) {
+  [data-sidebar="compact"] .language-control { flex-direction: column; align-self: center; margin-inline: 0; }
+  [data-sidebar="compact"] .language-long { display: none; }
+  [data-sidebar="compact"] .language-short { display: inline; }
+}
+@media (max-width: 800px) {
+  .language-control { width: max-content; margin: 8px 0 0; }
+  body:not([data-startup]) .app-sidebar:has(#mobile-menu:not([hidden])[aria-expanded=false]) .language-control { display: none; }
 }

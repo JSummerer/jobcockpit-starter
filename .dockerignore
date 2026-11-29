@@ -8,6 +8,9 @@
 !static/
 !static/index.html
 !static/app.js
+!static/locale.js
+!static/locale-page.js
+!static/locale-server.js
 !static/planning.js
 !static/finder.js
 !static/style.css

@@ -12,6 +12,9 @@
 /static/*
 !/static/index.html
 !/static/app.js
+!/static/locale.js
+!/static/locale-page.js
+!/static/locale-server.js
 !/static/planning.js
 !/static/finder.js
 !/static/style.css
@@ -27,3 +30,4 @@
 !/tests/test_http.py
 !/tests/test_intake.py
 !/tests/test_workflow_recovery.py
+!/tests/language_browser.cjs

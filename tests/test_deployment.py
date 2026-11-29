@@ -16,6 +16,7 @@ import cockpit as c
 from test_http import free_test_port,wait_for_test_server
 
 RUNTIME_FILES = ('cockpit.py', 'job_fields.py', 'proposal.example.json', 'static/index.html', 'static/app.js',
+                 'static/locale.js', 'static/locale-page.js', 'static/locale-server.js',
                  'static/planning.js', 'static/finder.js', 'static/style.css',
                  'static/dashboard.css', 'static/detail.css', 'static/tools.css',
                  'static/proposal.example.csv')

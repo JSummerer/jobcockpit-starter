@@ -8,6 +8,9 @@
   <link rel="stylesheet" href="/dashboard.css">
   <link rel="stylesheet" href="/detail.css">
   <link rel="stylesheet" href="/tools.css">
+  <script defer src="/locale.js"></script>
+  <script defer src="/locale-page.js"></script>
+  <script defer src="/locale-server.js"></script>
   <script defer src="/planning.js"></script>
   <script defer src="/finder.js"></script>
   <script defer src="/app.js"></script>
@@ -39,6 +42,10 @@
     <button id="snippets-tab" type="button" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9zM14 3v6h6M8 13h8M8 17h5"/></svg><span class="nav-label">Textbausteine</span></button>
     <button id="backup-tab" type="button" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6zM8 12l3 3 5-6"/></svg><span class="nav-label">Datensicherung</span></button>
   </nav>
+  <div class="language-control" role="group" aria-label="Sprache der Oberfläche">
+    <button type="button" data-language-choice="de" lang="de" aria-label="Deutsch" aria-pressed="true"><span class="language-long">Deutsch</span><span class="language-short" aria-hidden="true">DE</span></button>
+    <button type="button" data-language-choice="en" lang="en" aria-label="English" aria-pressed="false"><span class="language-long">English</span><span class="language-short" aria-hidden="true">EN</span></button>
+  </div>
   <div class="sidebar-inventory"><svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v7c0 4 16 4 16 0V5M4 12v7c0 4 16 4 16 0v-7"/></svg><span id="snapshot">Bestand wird geladen …</span></div>
   <div id="sidebar-hint" hidden aria-hidden="true"><span></span></div>
 </aside>

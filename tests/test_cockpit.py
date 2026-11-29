@@ -1308,6 +1308,20 @@ class CockpitTests(unittest.TestCase):
             with self.assertRaises(ValueError):c.create_manual(self.db,self.manual(**changes))
         self.assertEqual(c.jobs(self.db),[])
         c.create_manual(self.db,self.manual(url=''));self.assertIn('Kein Quellenlink',c.jobs(self.db)[0]['research']['evidence'])
+
+    def test_manual_language_only_initializes_app_authored_text(self):
+        fields = self.manual(url='', title='Heute', notes='Gesammelt')
+        with self.assertRaisesRegex(ValueError, 'Sprache'):
+            c.create_manual(self.db, fields, language='unsupported')
+        self.assertEqual(c.jobs(self.db), [])
+        c.create_manual(self.db, fields, language='en')
+        job = c.jobs(self.db)[0]
+        self.assertEqual(job['research']['title'], 'Heute')
+        self.assertEqual(job['personal']['notes'], 'Gesammelt')
+        self.assertEqual(job['personal']['application_status'], 'Collected')
+        self.assertEqual(job['research']['availability'], 'Unverified')
+        self.assertIn('No source link provided', job['research']['evidence'])
+
     def deadline(self, **changes):
         return {'deadline_on':'2026-11-30','deadline_source_url':'https://example.org/job','deadline_checked_on':'2026-11-15','deadline_note':'Synthetic original explicitly says November 30',**changes}
     def test_restored_pending_deadlines_require_matching_provenance(self):

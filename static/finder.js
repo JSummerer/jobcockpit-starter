@@ -27,16 +27,16 @@ function makeFinderActionIcon(name) {
 // This dialog reads the current workspace, including when another view refreshed it.
 // Its callbacks use the same navigation and unsaved-edit checks as ordinary links.
 window.CockpitFinder = {
-  install({ canOpen, getJobs, getActions, openView, openJob }) {
+  install({ canOpen, getJobs, getActions, openView, openJob, displayLocation }) {
     const byId = id => document.getElementById(id);
     const dialog = byId('finder-dialog');
     const input = byId('finder-input');
     const results = byId('finder-results');
     const launcher = byId('open-finder');
-    launcher.querySelector('kbd').textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Strg K';
+    uiText(launcher.querySelector('kbd'), /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : L('Strg K', 'Ctrl K'));
     const areas = [...document.querySelectorAll('#workspace-navigation button')].map(button => ({
       id: button.id.replace(/-tab$/, ''),
-      label: button.querySelector('.nav-label').textContent,
+      label: CockpitLocale.original(button.querySelector('.nav-label')),
       icon: button.querySelector('svg')
     }));
     let returnFocus;
@@ -62,9 +62,10 @@ window.CockpitFinder = {
       return section;
     }
 
-    function option(section, title, detail, action, icon) {
+    function option(section, key, title, detail, action, icon) {
       const button = document.createElement('button');
       button.type = 'button';
+      button.dataset.finderKey = key;
       const name = document.createElement('span');
       name.textContent = title;
       if (icon) {
@@ -92,12 +93,15 @@ window.CockpitFinder = {
     function renderActions(heading, actions) {
       if (!actions.length) return;
       const section = group(heading);
-      for (const { label, run, icon } of actions) {
-        option(section, label, '', run, makeFinderActionIcon(icon));
+      for (const { id, label, run, icon } of actions) {
+        option(section, 'action:' + id, label, '', run, makeFinderActionIcon(icon));
       }
     }
 
-    function render() {
+    function render({ keepPosition = false } = {}) {
+      const focusedOption = keepPosition && results.contains(document.activeElement)
+        ? document.activeElement.dataset.finderKey : null;
+      const scrollTop = keepPosition ? results.scrollTop : 0;
       results.replaceChildren();
       const query = fold(input.value.trim());
       const words = query.split(/\s+/);
@@ -105,10 +109,13 @@ window.CockpitFinder = {
         const normalized = fold(text), expanded = fold(transliterate(text));
         return words.every(word => normalized.includes(word) || expanded.includes(word));
       };
-      const jobs = query ? getJobs().filter(({ id, research, catalog }) =>
-        matches([id, research.title, research.employer, research.location, ...(catalog?.location || [])].filter(Boolean).join(' '))) : [];
+      const jobs = query ? getJobs().filter(({ id, research, catalog }) => {
+        const places = catalog?.location || [];
+        return matches([id, research.title, research.employer, research.location, ...places,
+          ...places.filter(place => place !== 'Unklar').map(displayLocation)].filter(Boolean).join(' '));
+      }) : [];
       jobs.sort((a, b) => Number(fold(b.id) === query) - Number(fold(a.id) === query) ||
-        a.research.title.localeCompare(b.research.title, 'de') || a.id.localeCompare(b.id));
+        a.research.title.localeCompare(b.research.title, CockpitLocale.locale) || a.id.localeCompare(b.id));
       const queryTokens = tokens(query);
       const actions = getActions().filter(action => {
         if (!query) return action.suggest !== false;
@@ -118,37 +125,48 @@ window.CockpitFinder = {
       });
       const localActions = actions.filter(action => action.context);
       const globalActions = actions.filter(action => !action.context);
-      const destinations = query ? areas.filter(({ id, label }) => !['jobs', 'new'].includes(id) && matches(label)) : [];
+      const destinations = query ? areas.filter(({ id, label }) => !['jobs', 'new'].includes(id) && matches(String(label))) : [];
       const roleIcon = byId('jobs-tab').querySelector('svg');
 
       if (jobs.length) {
-        const section = group('Stellen');
+        const section = group(L('Stellen', 'Jobs'));
         for (const job of jobs.slice(0, 8)) {
           const places = job.catalog?.location?.filter(place => place !== 'Unklar') || [];
-          const location = places.join(' · ') || job.research.location?.trim();
+          const location = places.map(displayLocation).join(' · ') || job.research.location?.trim();
           const detail = [job.research.employer, location].filter(Boolean).join(' · ');
-          option(section, job.research.title, detail, () => openJob(job.id), roleIcon.cloneNode(true));
+          option(section, 'job:' + job.id, job.research.title, detail, () => openJob(job.id), roleIcon.cloneNode(true));
         }
       }
-      renderActions('Aktionen für diese Stelle', localActions);
+      renderActions(L('Aktionen für diese Stelle', 'Actions for this job'), localActions);
       if (query) {
-        renderActions('Aktionen', globalActions);
+        renderActions(L('Aktionen', 'Actions'), globalActions);
       } else {
-        renderActions('Stellen', globalActions.filter(action => action.group !== 'intake'));
-        renderActions('Erfassen', globalActions.filter(action => action.group === 'intake'));
+        renderActions(L('Stellen', 'Jobs'), globalActions.filter(action => action.group !== 'intake'));
+        renderActions(L('Erfassen', 'Add and import'), globalActions.filter(action => action.group === 'intake'));
       }
       if (destinations.length) {
-        const section = group('Bereiche');
-        for (const { id, label, icon } of destinations) option(section, label, '', () => openView(id), icon?.cloneNode(true));
+        const section = group(L('Bereiche', 'Views'));
+        for (const { id, label, icon } of destinations) {
+          option(section, 'view:' + id, label, '', () => openView(id), icon?.cloneNode(true));
+        }
       }
       const counts = [
-        jobs.length > 8 ? '8 von ' + jobs.length + ' Stellen' : jobs.length ? jobs.length + (jobs.length === 1 ? ' Stelle' : ' Stellen') : '',
-        actions.length ? actions.length + (actions.length === 1 ? ' Aktion' : ' Aktionen') : '',
-        destinations.length ? destinations.length + (destinations.length === 1 ? ' Bereich' : ' Bereiche') : '',
-      ].filter(Boolean);
-      byId('finder-count').textContent = !query ? '' :
-        counts.join(' · ') || 'Keine Treffer. Versuche einen anderen Suchbegriff.';
-      results.scrollTop = 0;
+        jobs.length > 8 ? L('8 von {0} Stellen', '8 of {0} jobs', CockpitLocale.number(jobs.length)) :
+          resultCount(jobs.length, L('1 Stelle', '1 job'), L('{0} Stellen', '{0} jobs', jobs.length)),
+        resultCount(actions.length, L('1 Aktion', '1 action'), L('{0} Aktionen', '{0} actions', actions.length)),
+        resultCount(destinations.length, L('1 Bereich', '1 view'), L('{0} Bereiche', '{0} views', destinations.length)),
+      ];
+      uiText(byId('finder-count'), !query ? '' : CockpitLocale.join(counts) ||
+        L('Keine Treffer. Versuche einen anderen Suchbegriff.', 'No results. Try another search term.'));
+      results.scrollTop = scrollTop;
+      if (focusedOption) {
+        const replacement = [...results.querySelectorAll('button')].find(button => button.dataset.finderKey === focusedOption);
+        (replacement || input).focus({ preventScroll: true });
+      }
+    }
+
+    function resultCount(count, singular, plural) {
+      return count === 0 ? '' : count === 1 ? singular : plural;
     }
 
     function open() {
@@ -163,7 +181,8 @@ window.CockpitFinder = {
     launcher?.addEventListener('click', open);
     byId('finder-close').addEventListener('click', close);
     dialog.addEventListener('cancel', event => { event.preventDefault(); close(); });
-    input.addEventListener('input', render);
+    input.addEventListener('input', () => render());
+    CockpitLocale.onChange(() => { if (dialog.open) render({ keepPosition: true }); });
     dialog.addEventListener('keydown', event => {
       if (event.isComposing) return;
       if (event.key === 'Escape') {
