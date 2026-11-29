@@ -1,0 +1,441 @@
+/* Daily agenda and the collection-wide view of saved application statuses. */
+:is(#today-view, #overview-view) {
+  --dashboard-gap: clamp(14px, 1.8vw, 24px);
+}
+:is(#today-view, #overview-view) > :is(section, nav, div) {
+  max-width: 1120px;
+  margin-inline: auto;
+}
+.app-workspace > main#today-view {
+  container-type: inline-size;
+  padding: 32px var(--page-gutter);
+}
+#today-view > :is(section, nav, div) {
+  max-width: var(--workspace-width);
+  margin-inline: 0;
+}
+#today-view:has(.today-quiet) > :is(section, nav, div) {
+  max-width: 56rem;
+}
+#today-view .today-intro, #overview-view .overview-intro {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+  padding: 0 0 20px;
+  margin-bottom: 0;
+}
+#today-view .today-intro h2, #overview-view .overview-intro h2 {
+  margin: 0;
+  font-size: clamp(28px, 2.5vw, 38px);
+  line-height: 1.15;
+  letter-spacing: -.045em;
+}
+#today-subtitle, #overview-count:not(:empty) {
+  margin: 5px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+#refresh-plan, #refresh-overview {
+  background: transparent;
+}
+#today-summary:not(:empty) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 16px;
+}
+#today-summary .agenda-jump {
+  min-height: 36px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  color: var(--accent-dark);
+}
+.agenda-jump-count {
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+#today-content {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--dashboard-gap);
+}
+#today-content:not(:has(> .plan-section ~ .plan-section)) > .plan-section {
+  grid-column: 1 / -1;
+  width: min(100%, 48rem);
+}
+.today-focus {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: inherit;
+  align-items: start;
+  gap: var(--dashboard-gap);
+}
+.today-upcoming {
+  min-width: 0;
+  display: grid;
+  gap: var(--dashboard-gap);
+}
+.dashboard-empty {
+  grid-column: 1 / -1;
+  padding: clamp(23px, 3vw, 38px);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--paper);
+}
+.dashboard-empty > :is(h2, h3) {
+  margin: 0;
+  font-size: clamp(20px, 2vw, 26px);
+  letter-spacing: -.035em;
+}
+.dashboard-empty p {
+  margin: 7px 0 0;
+  color: var(--muted);
+  font-size: 14px;
+}
+.dashboard-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 19px;
+}
+.dashboard-empty > button {
+  margin-top: 18px;
+}
+#today-content > .dashboard-empty {
+  width: min(100%, 38rem);
+}
+.today-quiet {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+}
+.today-checks {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--paper);
+}
+.today-checks > section {
+  grid-column: auto;
+  padding: 12px 16px;
+  min-width: 0;
+}
+.today-checks .today-deadline-context {
+  border-top: 0;
+  border-inline-start: 1px solid var(--line);
+}
+.today-personal-context h2 {
+  margin: 0 0 4px;
+  font-size: 13px;
+  letter-spacing: 0;
+}
+.today-personal-context p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.today-quiet .dashboard-actions { margin: 0; }
+.today-pending-review h2, .recent-jobs h2 {
+  margin: 0;
+  font-size: 17px;
+  line-height: 1.35;
+  letter-spacing: -.25px;
+}
+.today-pending-review h2 { margin-bottom: 10px; }
+.recent-jobs {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--paper);
+}
+.recent-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  padding: 14px 16px;
+}
+.recent-header .dashboard-actions button {
+  min-height: 32px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+.recent-jobs ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.recent-jobs li {
+  border-top: 1px solid var(--line);
+}
+.recent-jobs .recent-job {
+  display: grid;
+  width: 100%;
+  min-height: 44px;
+  grid-template-columns: minmax(0, 1fr) minmax(5.7rem, .23fr) auto;
+  align-items: center;
+  gap: 7px 12px;
+  padding: 9px 16px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  text-align: left;
+}
+.recent-jobs li:last-child .recent-job { border-radius: 0 0 var(--radius) var(--radius); }
+.recent-jobs .recent-job:hover { background: var(--canvas); }
+.recent-jobs .recent-job:focus-visible { outline-offset: -3px; }
+.recent-identity { display: grid; gap: 2px; min-width: 0; }
+.recent-meta { display: contents; }
+.recent-role {
+  color: var(--ink);
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+.recent-employer, .recent-job time {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 450;
+}
+.recent-employer { overflow-wrap: anywhere; }
+.recent-job time { font-variant-numeric: tabular-nums; }
+.recent-action { color: var(--accent-dark); font-size: 12px; }
+.recent-job:is(:hover, :focus-visible) .recent-action { text-decoration: underline; }
+#today-view #today-review.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: white;
+}
+#today-view #today-review.primary:hover {
+  background: var(--accent-dark);
+}
+.deadline-coverage {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.today-deadline-context {
+  grid-column: 1 / -1;
+  max-width: 64rem;
+  padding: 10px 0 0;
+  border-top: 1px solid var(--line);
+}
+.today-deadline-context h2 {
+  margin: 0 0 4px;
+  font-size: 13px;
+  letter-spacing: 0;
+}
+#today-view .plan-section {
+  padding: 18px clamp(14px, 1.6vw, 22px);
+}
+#today-view #today-due {
+  border-top: 3px solid var(--accent);
+  padding-top: 16px;
+}
+#today-view .plan-section-header h2 {
+  font-size: 18px;
+  line-height: 1.3;
+  scroll-margin: 24px;
+}
+#today-view .plan-count:empty {
+  display: none;
+}
+#today-view .plan-card {
+  margin-top: 12px;
+  padding: 10px 0 0;
+}
+.plan-card-header {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.plan-card-role { min-width: 0; }
+.plan-timing {
+  display: grid;
+  justify-items: end;
+  gap: 1px;
+  flex-shrink: 0;
+  padding: 3px 8px;
+  border-radius: 5px;
+  background: var(--canvas);
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.plan-card[data-timing="today"] .plan-timing {
+  background: var(--pale);
+  color: var(--accent-dark);
+}
+.plan-card[data-timing="past"] .plan-timing {
+  background: #fcf0ea;
+  color: #884023;
+}
+.plan-section[data-kind="deadline"] .plan-card:not([data-timing="past"]) .plan-timing {
+  background: #faf4e8;
+  color: #76541f;
+}
+.plan-section[data-kind="deadline"] .plan-card[data-timing="past"] .plan-timing {
+  background: var(--canvas);
+  color: var(--muted);
+}
+.plan-card-content {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 3px 14px;
+  margin-top: 3px;
+}
+.plan-card-body { flex: 1 1 11rem; min-width: 0; }
+.plan-card-body:empty { display: none; }
+#today-view .plan-card-body > p { margin: 0; }
+#today-view .plan-card-body > p + p { margin-top: 3px; }
+.plan-card-body > .plan-date-unknown { font-weight: 600; }
+#today-view .plan-card-content .plan-card-actions {
+  justify-content: end;
+  margin-inline-start: auto;
+}
+.plan-section-footer:has(> :not([hidden])) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 12px;
+  padding-top: 9px;
+  border-top: 1px solid var(--line);
+}
+.plan-section-footer button { margin: 0; }
+.plan-section-footer .plan-collection {
+  min-height: 32px;
+  margin-inline-start: auto;
+  padding: 4px 8px;
+  color: var(--accent-dark);
+  font-size: 12px;
+}
+.plan-section .deadline-coverage {
+  margin-top: 12px;
+  padding-top: 9px;
+  border-top: 1px solid var(--line);
+}
+#today-view .more-planning {
+  display: grid;
+  gap: 4px;
+  max-width: 64rem;
+}
+#today-view .plan-disclosure > summary {
+  padding-block: 8px;
+}
+@container (width < 46rem) {
+  #today-content { grid-template-columns: minmax(0, 1fr); }
+  #today-summary:not(:empty) {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: thin;
+    padding: 4px;
+    margin-inline: -4px;
+  }
+  #today-summary .agenda-jump { flex-shrink: 0; }
+}
+@media (max-width: 800px) {
+  .app-workspace > main#today-view { padding: 22px 16px; }
+}
+@media (max-width: 540px) {
+  .today-checks, .recent-jobs .recent-job { grid-template-columns: minmax(0, 1fr); }
+  .today-checks .today-deadline-context { border-top: 1px solid var(--line); border-inline-start: 0; }
+  .recent-meta { display: flex; justify-content: space-between; gap: 2px 10px; }
+}
+#overview-groups {
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--dashboard-gap);
+}
+.overview-statuses {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 21rem), 1fr));
+  gap: var(--dashboard-gap);
+  align-items: start;
+}
+.overview-statuses > .overview-group {
+  padding: 18px clamp(14px, 1.6vw, 22px);
+}
+#overview-view .overview-group-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 4px 14px;
+}
+#overview-view .overview-group-header h3 {
+  white-space: pre-wrap;
+}
+#overview-view .overview-unassigned {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 16px;
+  padding: 10px 2px;
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+}
+#overview-view .overview-unassigned h3 {
+  font-size: 14px;
+  color: var(--muted);
+}
+#overview-view .overview-open, #overview-view .overview-job {
+  min-height: 30px;
+  margin: 0;
+  padding: 3px 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent-dark);
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+#overview-view .overview-open {
+  font-size: 12px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+#overview-view .overview-limit {
+  margin: 10px 0 0;
+  font-size: 12px;
+}
+#overview-view .plan-card {
+  margin-top: 11px;
+  padding: 10px 0 0;
+}
+#overview-view .plan-card h4, #overview-view .plan-card p {
+  margin: 0;
+}
+#overview-view .overview-job {
+  display: block;
+  max-width: 100%;
+  font-size: 15px;
+  font-weight: 650;
+  line-height: 1.4;
+}
+#overview-view .overview-job:is(:hover, :focus-visible) {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+#overview-view .plan-card .plan-action {
+  margin: 6px 0 3px;
+  font-weight: 450;
+}
+@media (max-width: 600px) {
+  #today-view .today-intro, #overview-view .overview-intro {
+    padding-bottom: 15px;
+  }
+  #today-view .agenda-actions {
+    margin-inline-start: 0;
+    justify-content: flex-start;
+  }
+}

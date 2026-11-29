@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "proposals": [
+    {
+      "id": "DEMO-001",
+      "base_version": 0,
+      "research": {
+        "employer": "Synthetisches Beispielunternehmen",
+        "title": "Beispielrolle, keine echte Stelle",
+        "location": "Beispielort",
+        "url": "https://example.org/jobs/demo",
+        "evidence": "Nur Schema-Beispiel. Kein Arbeitgeber geprüft und keine offene Stelle behauptet."
+      },
+      "sources": [
+        {
+          "url": "https://example.org/jobs/demo",
+          "checked_at": "2026-11-15",
+          "note": "Synthetisches Beispiel, bei echten Vorschlägen durch tatsächlich gelesene Quellen ersetzen."
+        }
+      ],
+      "rationale": "Zeigt nur das Importformat. Nicht in einen echten Arbeitsbestand übernehmen."
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+# Deny by default: only runtime source is sent to the builder.
+**
+!Dockerfile
+!.dockerignore
+!cockpit.py
+!job_fields.py
+!proposal.example.json
+!static/
+!static/index.html
+!static/app.js
+!static/planning.js
+!static/finder.js
+!static/style.css
+!static/dashboard.css
+!static/detail.css
+!static/tools.css
+!static/proposal.example.csv

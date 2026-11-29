@@ -1,0 +1,24 @@
+name: jobcockpit-starter
+
+services:
+  app:
+    build: .
+    command:
+      - --db
+      - /data/${JOBCOCKPIT_DB:-cockpit.sqlite3}
+      - serve
+      - --port
+      - "${JOBCOCKPIT_PORT:-18766}"
+      - --container-listener
+    ports:
+      - "127.0.0.1:${JOBCOCKPIT_PORT:-18766}:${JOBCOCKPIT_PORT:-18766}"
+    volumes:
+      - data:/data
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  data:
