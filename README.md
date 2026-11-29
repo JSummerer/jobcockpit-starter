@@ -1,6 +1,14 @@
 # Jobcockpit
 
-Jobcockpit ist eine lokale Stellenverwaltung für eine Person. Du sammelst Stellen, prüfst Recherchevorschläge und hältst Notizen, Anschreiben und nächste Schritte fest. Beim ersten Start wird eine leere SQLite-Datenbank angelegt. Die Oberfläche ist deutschsprachig und verwendet für den Kalender die Zeitzone Europe/Berlin.
+Jobcockpit ist eine lokale Stellenverwaltung für eine Person. Du sammelst Stellen, prüfst Recherchevorschläge und hältst Notizen, Anschreiben und nächste Schritte fest. Beim ersten Start wird eine leere SQLite-Datenbank angelegt. Die Oberfläche startet auf Deutsch. Über **Deutsch / English** in der Navigation wechselst du die Sprache. Auf dem Smartphone öffnest du dafür **Menü**. Der Browser merkt sich deine Wahl. Der Planungskalender verwendet die Zeitzone Europe/Berlin.
+
+## Quick start in English
+
+Jobcockpit runs on your own computer. Start Docker, open a terminal in the folder containing `compose.yaml` and run `docker compose up -d --build`. [Open Jobcockpit](http://127.0.0.1:18766/).
+
+Choose **English** in the sidebar, or open **Menü** on a narrow screen. Under **Today**, choose **Add your first job**. Enter a company and job title, then save. Switching languages keeps your current form and your own text. Your browser remembers the language for this installation.
+
+To update an existing Git clone, run `git pull --ff-only` and then `docker compose up -d --build` in the same project directory. Keep using the same Compose project and volume to reopen your saved jobs.
 
 ## Mit Docker starten
 
@@ -46,3 +54,5 @@ Die Python-Tests verwenden synthetische Daten. Für die HTTP-Tests muss der Rech
 ```sh
 python3 -B -m unittest discover -s tests -p 'test_*.py'
 ```
+
+Mit Node.js, Playwright und dessen Chromium-Browser führt `node tests/language_browser.cjs` die Sprachwechsel-Prüfung auf einer temporären Datenbank aus. Die App selbst benötigt diese Testwerkzeuge nicht.
