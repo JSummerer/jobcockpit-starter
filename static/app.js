@@ -1,44 +1,38 @@
 'use strict';
+const language=window.CockpitLanguage;
+const t=language?.t??(text=>text);
 const jobsPerPage = 60;
-let state = {jobs: [], proposals: [], imports: [], snippets: []}, selected = null, dirty = false, limit = jobsPerPage, busy = false, snippetId = null, snippetVersion = 0, snippetSaveUncertain = false, proposalLimit = 5;
+let state = {jobs: [], proposals: [], imports: [], snippets: []}, selected = null, dirty = false, limit = jobsPerPage, busy = false, proposalLimit = 5;
 let comparisonIds = [], comparisonOpen = false, comparisonHideEmpty = false;
 const resultPresentations=['list','cards'];
 let collectionPresentation='list', lastResultsPresentation='list', collectionDetailOpen=false;
 let compareSelecting=false, distributionLimit=8, reverseListSort=false;
+const collectionHash='#stellen',reviewListHash=collectionHash+'/pruefliste';
+let reviewList=null,reviewRoute='';
 try{
  const saved=localStorage.getItem('jobcockpit.collection.presentation');
  if(resultPresentations.includes(saved))collectionPresentation=lastResultsPresentation=saved;
 }catch{/* The presentation still works when browser storage is unavailable. */}
 let detailOrigin = null, collectionScrollTop = 0, comparisonLauncher = null;
+let applications;
 const $ = id => document.getElementById(id);
-const labels = {
- employer:L('Unternehmen','Company'),title:L('Titel','Title'),location:L('Ort','Location'),
- employment:L('Vertrag / Beschäftigung','Contract / employment'),url:L('Originalanzeige','Original posting'),
- fit:L('Einordnung der Recherche','Research assessment'),requirements:L('Anforderungen','Requirements'),
- hours:L('Arbeitszeit','Working hours'),work_model:L('Arbeitsmodell','Work arrangement'),
- region:L('Region','Region'),company_context:L('Unternehmenskontext','Company context'),
- salary:L('Gehalt','Salary'),availability:L('Verfügbarkeit laut Recherche','Availability based on research'),
- checked_on:L('Zuletzt geprüft','Last checked'),added_on:L('Aufgenommen','Added'),
- evidence:L('Beleg / Grenzen','Evidence / limitations'),match_url:L('Profilabgleich','Profile comparison'),
- metadata_url:L('Metadaten','Metadata'),sources_url:L('Quellenarchiv','Source archive'),
- deadline_on:L('Bewerbungsfrist laut Quelle','Application deadline per source'),
- deadline_source_url:L('Fristquelle','Deadline source'),
- deadline_checked_on:L('Fristquelle geprüft am','Deadline source checked on'),
- deadline_note:L('Beleg zur Frist','Deadline evidence')
-};
-const personalLabels = {
- priority:L('Meine Priorität','My priority'),application_status:L('Mein Status','My status'),
- next_step:L('Mein nächster Schritt','My next step'),notes:L('Meine Notizen','My notes'),
- applied_on:L('Beworben am','Applied on'),followup_on:L('Wiedervorlage','Follow-up')
-};
-function el(tag,text,cls){const node=document.createElement(tag);if(text!==undefined)uiText(node,text);if(cls)node.className=cls;return node;}
-function message(text){uiText($('message'),text);}
-function newUiError(text){
- const error=Error(String(text));
- error.uiMessage=text;
- return error;
+const labels = {employer:t('Unternehmen'),title:t('Titel'),location:t('Ort'),employment:t('Vertrag / Beschäftigung'),url:t('Originalanzeige'),fit:t('Einordnung der Recherche'),requirements:t('Anforderungen'),hours:t('Arbeitszeit'),work_model:t('Arbeitsmodell'),region:t('Region'),company_context:t('Unternehmenskontext'),salary:t('Gehalt'),availability:t('Verfügbarkeit laut Recherche'),checked_on:t('Zuletzt geprüft'),added_on:t('Aufgenommen'),evidence:t('Beleg / Grenzen'),match_url:t('Profilabgleich'),metadata_url:t('Metadaten'),sources_url:t('Quellenarchiv'),deadline_on:t('Bewerbungsfrist laut Quelle'),deadline_source_url:t('Fristquelle'),deadline_checked_on:t('Fristquelle geprüft am'),deadline_note:t('Beleg zur Frist')};
+const personalLabels = {priority:t('Meine Priorität'),application_status:t('Mein Status'),next_step:t('Mein nächster Schritt'),notes:t('Meine Notizen'),applied_on:t('Beworben am'),followup_on:t('Wiedervorlage')};
+function el(tag,text,cls){const node=document.createElement(tag);if(text!==undefined)node.textContent=text;if(cls)node.className=cls;return node;}
+function message(text,kind='warning',{transient=kind==='status'}={}){
+ const banner=$('message');
+ banner.toggleAttribute('data-transient',transient);
+ banner.dataset.kind=kind;banner.textContent=text;
 }
-function localizedError(error){return error.uiMessage||serverMessage(error.message);}
+// A confirmation belongs to the action just completed. Keep conflict,
+// recovery and working-file warnings until they are explicitly resolved.
+function clearTransientMessage(){
+ if($('message').hasAttribute('data-transient'))message('');
+}
+document.addEventListener('input',clearTransientMessage,true);
+document.addEventListener('click',event=>{
+ if(event.target.closest?.('[data-detail-tab],[data-selection-action]'))clearTransientMessage();
+},true);
 function revealInView(node,{block='nearest'}={}){
  node?.scrollIntoView?.({block,inline:'nearest',behavior:'instant'});
 }
@@ -47,144 +41,91 @@ function restoreDocumentScroll(top){
 }
 function rememberCollectionScroll(){
  const view=$('jobs-view');
- if(!view.hidden&&!view.querySelector('.list-pane').hidden)collectionScrollTop=window.scrollY;
-}
-function safeLink(url,label){let a;try{const u=new URL(url);if(!['http:','https:'].includes(u.protocol)||u.username||u.password)throw Error();a=el('a',label);a.href=u.href;a.target='_blank';a.rel='noopener noreferrer';a.referrerPolicy='no-referrer';}catch{a=el('span',L('{0} (Link ungültig)','{0} (invalid link)',label));}return a;}
-let workingFileChanged=false;
-const workingFileWarning=L(
- 'Die Arbeitsdatei hat gewechselt oder ist nicht eindeutig. Sichere offene Eingaben und lade die Browserseite neu, um die neue Arbeitsdatei zu öffnen.',
- 'The working file has changed or could not be identified. Back up any unsaved input and reload the page to open the new working file.'
-);
-function checkWorkingFile(){
- if(!workingFileChanged)return;
- const error=newUiError(workingFileWarning);
- error.beforeWrite=true;
- throw error;
-}
-async function api(path,body){
- if(body!==undefined)checkWorkingFile();
- const options=body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json','X-Cockpit-Token':state.csrf},body:JSON.stringify(body)};
- const response=await fetch(path,options),result=await response.json();
- if(!response.ok){
-  const error=Error(result.error||'Aktion fehlgeschlagen');
-  error.uiMessage=result.error?serverMessage(result.error):L('Aktion fehlgeschlagen','Action failed');
-  error.details=result;error.status=response.status;throw error;
+ if(!view.hidden&&!view.querySelector('.list-pane').hidden){
+  collectionScrollTop=window.scrollY;
+  rememberListPlace();
  }
- return result;
 }
-document.addEventListener('click',event=>{
- if(workingFileChanged&&event.target.closest?.('a[download][href^="/api/"]')){
-  event.preventDefault();message(workingFileWarning);
- }
+function safeLink(url,label){let a;try{const u=new URL(url);if(!['http:','https:'].includes(u.protocol)||u.username||u.password)throw Error();a=el('a',label);a.href=u.href;a.target='_blank';a.rel='noopener noreferrer';a.referrerPolicy='no-referrer';}catch{a=el('span',label+t(' (Link ungültig)'));}return a;}
+const selectionLabels={undecided:t('Offen'),saved:t('Gemerkt'),pass:t('Passt nicht')};
+const workspace=window.CockpitWorkspace?.create({
+ current:()=>state,personalFields:Object.keys(personalLabels),selectionLabels
 });
-function mayLeave(){return !dirty||window.confirm(String(L('Ungespeicherte Änderungen verwerfen?','Discard unsaved changes?')));}
-function definiteWriteRejection(error){
- return error.beforeWrite===true||([400,403,409,413,415].includes(error.status)&&typeof error.details?.error==='string');
+const {api,storageScope,definiteWriteRejection,validReceiptId,isFavorite,selectionOf,knownVersion,
+ unconfirmedPersonal,completePersonalBase,validateWorkspace,requestPersonal,requestSelection,
+ confirmedSelection,confirmedPersonal}=workspace||{};
+function downloadBlob(blob,filename){
+ const url=URL.createObjectURL(blob),anchor=el('a');
+ try{
+  anchor.href=url;anchor.download=filename;
+  document.body.append(anchor);anchor.click();
+ }finally{
+  anchor.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+ }
 }
-function validReceiptId(id){
- return typeof id==='string'&&/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/.test(id);
+async function downloadWorkspaceFile(button,path,mime,filename){
+ button.disabled=true;
+ try{
+  downloadBlob(await workspace.download(path,mime),filename);
+ }catch(error){
+  const fallback=t('Datei konnte nicht heruntergeladen werden. Prüfe, ob der lokale Server noch läuft.');
+  message(error instanceof TypeError?fallback:error.message||fallback);
+ }finally{button.disabled=false;}
 }
-function isFavorite(job){return job.favorite??job.viewer_favorite??false;}
-const selectionLabels={undecided:L('Offen','Unreviewed'),saved:L('Gemerkt','Saved'),pass:L('Passt nicht','Not a fit')};
-const uncertainSelections=new Set();
-function selectionOf(job){return job.selection??(isFavorite(job)?'saved':'undecided');}
-function knownVersion(value){return Number.isSafeInteger(value)&&value>0;}
-function completePersonalBase(job){
- return knownVersion(job.personal_version)&&knownVersion(job.research_version)&&
-  Object.keys(personalLabels).every(key=>typeof job.personal[key]==='string');
+$('backup-download').addEventListener('click',event=>downloadWorkspaceFile(event.currentTarget,
+ '/api/backup','application/octet-stream','cockpit-backup.sqlite3'));
+$('csv-download').addEventListener('click',event=>downloadWorkspaceFile(event.currentTarget,
+ '/api/export.csv','text/csv','jobs-export.csv'));
+function mayLeave(){
+ if(!dirty)return true;
+ if(tableQueue)return window.confirm(t('Eingaben für diese Stelle und die übrigen Tabellenzeilen verwerfen? Bereits gespeicherte Stellen bleiben erhalten.'));
+ return window.confirm(t('Ungespeicherte Änderungen verwerfen?'));
+}
+function personalConflictContext(job){
+ return {caption:[job.research.title,job.research.employer].filter(Boolean).join(' · '),version:job.personal_version};
 }
 async function load(todayReturn){installState(await api('/api/state'),todayReturn);}
-// Validate complete collections before replacing the working snapshot or its write token.
-function validateWorkspace(snapshot){
- const previousPath=state.active_database?.path,newPath=snapshot?.active_database?.path;
- if(previousPath&&typeof newPath==='string'&&newPath!==previousPath){
-  workingFileChanged=true;
-  throw newUiError(workingFileWarning);
- }
- const record=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
- const textFields=value=>record(value)&&Object.values(value).every(field=>field===null||typeof field==='string');
- const rows=(value,valid)=>Array.isArray(value)&&value.every(item=>record(item)&&valid(item));
- const previousJobs=new Map(state.jobs.map(job=>[job.id,job]));
- function validJob(job){
-  if(typeof job.id!=='string'||!job.id.length||!textFields(job.research)||!textFields(job.personal)||
-     typeof job.research.title!=='string'||typeof job.research.employer!=='string')return false;
-  const previous=previousJobs.get(job.id);
-  if(!Object.hasOwn(job,'selection')&&(previous?.selection!==undefined||uncertainSelections.has(job.id)))return false;
-  if(Object.hasOwn(job,'selection')&&(!Object.hasOwn(selectionLabels,job.selection)||
-     (typeof job.favorite==='boolean'&&job.favorite!==(job.selection==='saved'))))return false;
-  for(const key of ['personal_version','research_version']){
-   if(Object.hasOwn(job,key)?!knownVersion(job[key]):previous&&Object.hasOwn(previous,key))return false;
-  }
-  for(const [key,type] of [['cover_letter_draft','string'],['favorite','boolean'],['viewer_favorite','boolean']]){
-   if(Object.hasOwn(job,key)?typeof job[key]!==type:previous&&Object.hasOwn(previous,key))return false;
-  }
-  // Older, sparse records can be browsed. A new read must preserve fields already supplied.
-  return !previous||Object.keys(previous.personal).every(key=>Object.hasOwn(job.personal,key)&&
-   (previous.personal[key]===null||typeof job.personal[key]==='string'));
- }
- const validProposal=p=>Number.isInteger(p.id)&&typeof p.job_id==='string'&&textFields(p.patch)&&
-  rows(p.sources,textFields)&&(p.duplicates==null||rows(p.duplicates,match=>Array.isArray(match.reasons)));
- const validSnippet=item=>typeof item.id==='string'&&typeof item.title==='string'&&typeof item.body==='string'&&knownVersion(item.version);
- const uniqueIds=items=>new Set(items.map(item=>item.id)).size===items.length;
- if(!snapshot||!rows(snapshot.jobs,validJob)||!rows(snapshot.proposals,validProposal)||
-    !uniqueIds(snapshot.jobs)||!uniqueIds(snapshot.proposals)||
-    !Array.isArray(snapshot.imports)||!snapshot.imports.every(record)||
-    (snapshot.snippets===undefined?Boolean(state.snippets?.length):
-      !rows(snapshot.snippets,validSnippet)||!uniqueIds(snapshot.snippets))){
-  throw newUiError(L('Der Server hat einen unvollständigen Arbeitsstand gesendet. Bitte erneut laden.',
-   'The server returned incomplete workspace data. Reload the page.'));
- }
- if(previousPath&&newPath!==previousPath){
-  workingFileChanged=true;
-  throw newUiError(workingFileWarning);
- }
- if(state.csrf&&(typeof snapshot.csrf!=='string'||!snapshot.csrf.trim())){
-  throw newUiError(L('Der Arbeitsstand enthält keine gültige Sitzungsbestätigung. Bitte erneut laden.',
-   'The workspace data is missing a valid session token. Reload the page.'));
- }
+async function reloadAfterWrite(jobId,resolution){
+ installState(await api('/api/state'),undefined,{requiredJob:jobId,resolution});
 }
-function installState(snapshot,todayReturn){
- validateWorkspace(snapshot);
- workingFileChanged=false;
- uncertainSelections.clear();
+function installState(snapshot,todayReturn,options={}){
+ validateWorkspace(snapshot,options);
+ language.calendar(snapshot.calendar_timezone);
+ $('demo-notice').hidden=snapshot.temporary_demo!==true;
+ $('backup-restore').hidden=snapshot.temporary_demo===true;
+ $('restore-file').disabled=snapshot.temporary_demo===true;
+ $('demo-restore').hidden=snapshot.temporary_demo!==true;
+ $('calendar-zone').textContent=language.timeZone;
+ const {partial}=options;
+ if(!partial)workspace.accepted();
  state=snapshot;
- uiText($('application-build'),typeof state.application_build==='string'&&/^[0-9a-f]{16}$/.test(state.application_build)
-  ? state.application_build : L('Keine Kennung gemeldet','Build ID unavailable'));
- const active=state.active_database;
- uiText($('active-database-name'),active?.name
-  ? L('Aktive Arbeitsdatei: {0}','Active working file: {0}',active.name)
-  : L('Arbeitsdatei nicht gemeldet – Startpfad prüfen','Working file unavailable. Check the startup path.'));
- uiText($('active-database-path'),active?.path||L(
-  'Der Server meldet keinen Dateipfad. Vor Bearbeitung den verwendeten --db-Startbefehl prüfen.',
-  'The server did not report a file path. Check the --db startup argument before making changes.'
- ));
- uiText($('snapshot'),collectionJobCount(state.jobs.length));
- const latest=state.imports[0];
- if(latest){
-  const imported=new Date(latest.imported_at);
-  uiText($('last-inventory-import'),L('{0} · {1}','{0} · {1}',
-   L('{0}','{1}',imported.toLocaleString('de-DE'),imported.toLocaleString('en-GB')),latest.source_name));
- }else uiText($('last-inventory-import'),L('Bisher kein administrativer CSV-Bestandsimport.','No administrative CSV inventory import yet.'));
- renderList();renderProposals();renderToday(todayReturn);renderSnippetList();renderOverview();
+ const hasRecommendations=state.jobs.some(job=>job.recommendation);
+ document.querySelector('[data-quick-filter="recommended"]').hidden=!hasRecommendations;
+ const {label,ids}=snapshot.review_list||{};
+ reviewList=typeof label==='string'&&label.trim()&&Array.isArray(ids)&&ids.every(id=>typeof id==='string')
+  ? {label,ids:new Set(ids)} : null;
+ $('application-build').textContent=typeof state.application_build==='string'&&/^[0-9a-f]{16}$/.test(state.application_build)
+  ? state.application_build : t('Keine Kennung gemeldet');
+ const active=state.active_database;$('active-database-name').textContent=active?.name?t`Aktive Arbeitsdatei: ${active.name}`:t('Arbeitsdatei nicht gemeldet – Startpfad prüfen');$('active-database-path').textContent=active?.path||t('Der Server meldet keinen Dateipfad. Vor Bearbeitung den verwendeten --db-Startbefehl prüfen.');const latest=state.imports[0];
+$('snapshot').textContent=state.jobs.length+' '+(state.jobs.length===1?t('Stelle'):t('Stellen'));
+$('last-inventory-import').textContent=latest
+ ? language.formatTime(latest.imported_at)+' · '+latest.source_name
+ : t('Bisher kein administrativer CSV-Bestandsimport.');
+ const form=$('detail').querySelector('.detail-personal');
+ if(form)personalEditors.get(form)?.syncResearch(state.jobs.find(job=>job.id===form.dataset.editorJob));
+ renderInterruptions();renderList();renderProposals();renderToday(todayReturn);renderSnippetList();renderOverview();
 }
-function collectionJobCount(count){
- return count===1?L('1 Stelle','1 job'):L('{0} Stellen','{0} jobs',CockpitLocale.number(count));
-}
-function searchFields(job,includeDisplay=false){
- const research=Object.entries(job.research).map(([key,value])=>({
-  label:includeDisplay?L('Recherche · {0}','Research · {0}',labels[key]||key):null,text:String(value??''),key
- }));
- const personal=Object.entries(job.personal).map(([key,value])=>({
-  label:includeDisplay?L('Persönlich · {0}','Personal · {0}',key==='notes'?L('Eigene Notiz','My note'):personalLabels[key]||key):null,
-  text:String(value??'')
- }));
+function searchFields(job){
+ const research=Object.entries(job.research).map(([key,value])=>({label:t('Recherche · ')+(labels[key]||key),text:String(value??''),key}));
+ if(job.recommendation)research.push({label:t('Empfehlung'),text:job.recommendation.note,key:'recommendation'});
+ const personal=Object.entries(job.personal).map(([key,value])=>({label:t('Persönlich · ')+(key==='notes'?t('Eigene Notiz'):personalLabels[key]||key),text:String(value??''),key}));
  const catalog=listFacets.filter(facet=>facet.catalogField).flatMap(facet=>
-  catalogLabels(job,facet.catalogField).map(value=>({
-   label:includeDisplay?L('Stellenmerkmal · {0}','Job attribute · {0}',facet.label):null,
-   text:value,alias:catalogEnglish(facet.catalogField,value),
-   display:includeDisplay?catalogDisplay(facet.catalogField,value):null
-  })));
- return [...research,...personal,...catalog,{label:L('Stellen-ID','Job ID'),text:job.id}];
+  catalogLabels(job,facet.catalogField).flatMap(value=>{
+   const label=t('Stellenmerkmal · ')+facet.label,text=catalogLabel(facet.catalogField,value);
+   return text===value?[{label,text}]:[{label,text},{label,text:value}];
+  }));
+ return [...research,...personal,...catalog,{label:t('Stellen-ID'),text:job.id}];
 }
 function codePointStart(text,i){
  return i>0&&i<text.length&&text.charCodeAt(i)>=0xdc00&&text.charCodeAt(i)<=0xdfff&&text.charCodeAt(i-1)>=0xd800&&text.charCodeAt(i-1)<=0xdbff?i-1:i;
@@ -211,58 +152,13 @@ function boundedExcerpt(text,at=0){
  return (start?'…':'')+text.slice(start,end)+(end<text.length?'…':'');
 }
 function searchContext(job,q){
- for(const field of searchFields(job,true)){
+ for(const field of searchFields(job)){
   const folded=field.text.toLocaleLowerCase('de'),offset=folded.indexOf(q);
-  if(offset>=0||field.alias?.toLocaleLowerCase('de').includes(q))return {
-   text:L('Texttreffer · {0}: {1}','Text match · {0}: {1}',field.label,
-    field.display||boundedExcerpt(field.text,sourceOffset(field.text,folded,offset))),
-   key:field.key
-  };
+  if(offset>=0)return {text:t('Texttreffer · ')+field.label+': '+boundedExcerpt(field.text,sourceOffset(field.text,folded,offset)),key:field.key};
  }
- return {text:L('Texttreffer über Feldgrenzen hinweg.','Text match across fields.')};
+ return {text:t('Texttreffer über Feldgrenzen hinweg.')};
 }
-const listCollator=new Intl.Collator('de',{numeric:true});
-function exactListFacet(id,label,source,field,emptyLabel,search){
- return {id,label,search,emptyLabel,labels:{empty:L(...emptyLabel)},values(job){
-  const value=job[source][field]||'';
-  return [value.trim()?'value:'+value:'empty'];
- }};
-}
-function catalogLabels(job,field){
- const values=job.catalog?.[field];
- return Array.isArray(values)?[...new Set(values.filter(value=>typeof value==='string'&&value.trim()))]:[];
-}
-// Only derived catalog values use this vocabulary. Saved research and personal text remain verbatim.
-const catalogEnglishLabels={
- location:{
-  Deutschland:'Germany',Weltweit:'Worldwide',Österreich:'Austria',Schweiz:'Switzerland',
-  Bayern:'Bavaria',Hessen:'Hesse',Europa:'Europe',Köln:'Cologne',München:'Munich',
-  Nürnberg:'Nuremberg',Hannover:'Hanover',Wien:'Vienna',Zürich:'Zurich'
- },
- work_model:{'Vor Ort':'On-site','Mobiles Arbeiten':'Remote working available'},
- schedule:{Vollzeit:'Full-time',Teilzeit:'Part-time'},
- employment:{
-  'Reguläre Stelle':'Regular employment',Werkstudium:'Working student',Praktikum:'Internship',Trainee:'Trainee',
-  'Duales Studium':'Dual study programme',Ausbildung:'Vocational training',
-  'Studentische Hilfskraft':'Student assistant',Minijob:'Minijob', 'Freie Mitarbeit':'Freelance',
-  Zeitarbeit:'Agency work',Volontariat:'Traineeship'
- },
- contract:{Unbefristet:'Permanent',Befristet:'Fixed-term'}
-};
-function catalogEnglish(field,value){
- const vocabulary=catalogEnglishLabels[field];
- return value==='Unklar'?'Unclear':vocabulary&&Object.hasOwn(vocabulary,value)?vocabulary[value]:null;
-}
-function catalogDisplay(field,value){
- const translated=catalogEnglish(field,value);
- return translated&&translated!==value?L('{0}','{1}',value,translated):value;
-}
-function catalogFacet(id,label,field,search){
- return {id,label,search,catalogField:field,labels:{},values(job){
-  const values=catalogLabels(job,field);
-  return (values.length?values:['Unklar']).map(value=>'value:'+value);
- }};
-}
+const {listCollator,compareExact,compareJobIds,catalogLabels,catalogLabel}=window.CockpitCollection||{};
 function catalogIcon(pathData,className){
  const svgNamespace='http://www.w3.org/2000/svg';
  const icon=document.createElementNS(svgNamespace,'svg'),path=document.createElementNS(svgNamespace,'path');
@@ -273,131 +169,71 @@ function catalogIcon(pathData,className){
  icon.append(path);
  return icon;
 }
-const listFacets=[
- catalogFacet('location-filter',labels.location,'location',L('Ort suchen','Search locations')),
- catalogFacet('model-filter',labels.work_model,'work_model'),
- catalogFacet('schedule-filter',labels.hours,'schedule'),
- catalogFacet('employment-filter',L('Beschäftigungsart','Employment type'),'employment'),
- catalogFacet('contract-filter',L('Vertragsdauer','Contract duration'),'contract'),
- exactListFacet('employer-filter',labels.employer,'research','employer',
-  ['Ohne Unternehmen','No company'],L('Unternehmen suchen','Search companies')),
- exactListFacet('status-filter',L('Bewerbungsstand','Application status'),'personal','application_status',
-  ['Ohne Statusangabe','No status'],L('Bewerbungsstand suchen','Search application statuses')),
- exactListFacet('priority-filter',L('Priorität','Priority'),'personal','priority',
-  ['Ohne Priorität','No priority'],L('Priorität suchen','Search priorities')),
- {id:'viewer-stars-filter',label:L('Sichtung','Review'),quickChoice:'yes',labels:{
-  yes:L('Merkliste','Saved'),pass:selectionLabels.pass,undecided:selectionLabels.undecided,
-  legacy:L('Historisch importierte Sterne','Previously imported stars')
- },
-  values(job){
-   const decision=selectionOf(job),values=[decision==='saved'?'yes':decision];
-   if(job.viewer_favorite===true)values.push('legacy');
-   return values;
-  }},
- {id:'followup-filter',label:personalLabels.followup_on,quickChoice:'due',labels:{
-  due:L('Fällig bis heute','Due by today'),dated:L('Mit Termin','With a date'),
-  missing:L('Ohne Termin','No date'),invalid:L('Datum unklar','Unclear date')
- },
-  values(job,today){
-   const raw=job.personal.followup_on?.trim();
-   if(!raw)return ['missing'];
-   const date=CockpitPlanning.isoDate(raw);
-   if(!date)return ['invalid'];
-   return today&&date<=today?['dated','due']:['dated'];
-  }}
-];
+function recommendationStar(){
+ return catalogIcon('M8 1 10.1 5.4 15 6.1 11.5 9.5 12.3 14.4 8 12.1 3.7 14.4 4.5 9.5 1 6.1 5.9 5.4Z','recommendation-star');
+}
+document.querySelector('[data-quick-filter="recommended"]').prepend(recommendationStar());
+const listFacets=language&&window.CockpitCollection?CockpitCollection.createFacets(selectionOf):[];
 const quickListFilters={
+ recommended:{id:'recommendation-filter',value:'yes',toggle:true},
  all:{id:'viewer-stars-filter',value:''},
  open:{id:'viewer-stars-filter',value:'undecided'},
  pass:{id:'viewer-stars-filter',value:'pass'},
  favorites:{id:'viewer-stars-filter',value:'yes'},
- due:{id:'followup-filter',value:'due'}
+ due:{id:'followup-filter',value:'due',toggle:true}
 };
 const facetPickers=new Map();
 const facetPageSize=8;
 let openFacetPicker=null;
 let renderedListFacets=new Map();
-const compareExact=(a,b)=>a<b?-1:a>b?1:0;
-const compareJobIds=(a,b)=>compareExact(a.id,b.id);
-const listSorts=new Map([
- ['title',{read:j=>j.research.title?.trim(),compare:listCollator.compare}],
- ['employer',{read:j=>j.research.employer?.trim(),compare:listCollator.compare}],
- ['priority',{read:j=>j.personal.priority?.trim(),compare:listCollator.compare}],
- ['checked',{read:j=>CockpitPlanning.isoDate(j.research.checked_on),compare:(a,b)=>compareExact(b,a)}],
- ['added',{read:j=>CockpitPlanning.isoDate(j.research.added_on),compare:(a,b)=>compareExact(b,a)}],
- ['followup',{read:j=>CockpitPlanning.isoDate(j.personal.followup_on),compare:compareExact}]
-]);
-function sortJobList(jobs,order){
- const sort=listSorts.get(order);
- const direction=reverseListSort?-1:1;
- if(!sort)return jobs.sort((a,b)=>direction*compareJobIds(a,b));
- return jobs.map(job=>({job,value:sort.read(job)})).sort((a,b)=>
-  Number(!a.value)-Number(!b.value)||
-  (a.value&&b.value?direction*sort.compare(a.value,b.value):0)||
-  compareJobIds(a.job,b.job)
- ).map(({job})=>job);
-}
 function collectionCalendarDay(){
  const today=state.calendar_today;
  return CockpitPlanning.isoDate(today)===today?today:null;
 }
+function isReviewRoute(hash){return hash.startsWith(collectionHash+'/');}
+function activeReviewList(){return reviewRoute===reviewListHash?reviewList:null;}
+function syncCollectionAddress(){
+ const hash=window.location.hash,inCatalog=!$('jobs-view').hidden;
+ if(hash.startsWith('#job/')){syncSavedAddress();return;}
+ const currentCatalogAddress=hash===collectionHash||isReviewRoute(hash);
+ const address=inCatalog
+  ? reviewRoute||(currentCatalogAddress?collectionHash:hash)
+  : currentCatalogAddress?'':hash;
+ if(address!==hash)window.history.replaceState(window.history.state,'',address||window.location.pathname+window.location.search);
+}
 // The list and its return target use the same query. Each facet counts the
 // search and other facets, so users can see what switching its choice would show.
-function currentJobList({includeFacets=false}={}){
- const q=$('search').value.trim().toLocaleLowerCase('de');
- const filters=listFacets.map(facet=>({...facet,chosen:$(facet.id)?.value||''}));
- const today=collectionCalendarDay();
- const facets=new Map(),jobs=[];
- const active=filters.filter(facet=>includeFacets||facet.chosen);
- if(includeFacets)for(const {id} of active)facets.set(id,new Map([['',0]]));
- for(const job of state.jobs){
-  const fields=q?searchFields(job):[];
-  const textMatches=!q||fields.map(field=>field.text).join(' ').toLocaleLowerCase('de').includes(q)||
-   fields.some(field=>field.alias?.toLocaleLowerCase('de').includes(q));
-  if(!includeFacets&&!textMatches)continue;
-  const values=active.map(facet=>facet.values(job,today));
-  const failed=active.filter(({chosen},index)=>chosen&&!values[index].includes(chosen));
-  if(textMatches&&!failed.length)jobs.push(job);
-  if(!includeFacets)continue;
-  for(const [index,facet] of active.entries()){
-   const counts=facets.get(facet.id);
-   const included=textMatches&&(failed.length===0||(failed.length===1&&failed[0]===facet));
-   if(included)counts.set('',counts.get('')+1);
-   for(const value of values[index])counts.set(value,(counts.get(value)||0)+Number(included));
-  }
- }
- return {jobs:sortJobList(jobs,$('sort').value),q,hasFilters:!!(q||filters.some(facet=>facet.chosen)),facets};
+function currentJobList({includeFacets=false,place=null}={}){
+ const chosen=place?new Map(place.filters):null;
+ const filters=listFacets.map(facet=>({...facet,chosen:(chosen?chosen.get(facet.id):$(facet.id)?.value)||''}));
+ const scoped=place?place.review!==null:!!reviewRoute;
+ const members=place?reviewList?.ids:activeReviewList()?.ids;
+ return CockpitCollection.select(state.jobs,{
+  query:place?place.query:$('search').value,
+  filters,includeFacets,searchFields,today:collectionCalendarDay(),
+  members:scoped?(members??new Set()):null,
+  order:place?null:$('sort').value,reverse:reverseListSort
+ });
 }
 function updateSelectionNote(filtered){
  const index=selected?filtered.findIndex(job=>job.id===selected):-1,note=$('selection-note');
  note.hidden=!selected||(!collectionDetailOpen&&!dirty)||(index>=0&&index<limit);
- uiText(note,index<0?L(
-  'Die geöffnete Stelle liegt außerhalb des Filters. Suche oder Filter ändern, um sie wieder in der Liste zu sehen. Dein Editor bleibt unverändert.',
-  'The open job is outside the current filters. Change the search or filters to bring it back to the list. Your edits are preserved.'
- ):L(
-  'Die geöffnete Stelle liegt außerhalb des angezeigten Ausschnitts. Weitere Stellen anzeigen, um sie in der Liste zu sehen. Dein Editor bleibt unverändert.',
-  'The open job is further down the list. Show more jobs to bring it into view. Your edits are preserved.'
- ));
+ note.textContent=index<0?t('Die geöffnete Stelle liegt außerhalb des Filters. Suche oder Filter ändern, um sie wieder in der Liste zu sehen. Dein Editor bleibt unverändert.'):t('Die geöffnete Stelle liegt außerhalb des angezeigten Ausschnitts. Weitere Stellen anzeigen, um sie in der Liste zu sehen. Dein Editor bleibt unverändert.');
 }
-const listFilters=[{id:'search',label:L('Suche','Search')},...listFacets];
+const listFilters=[{id:'search',label:t('Suche')},...listFacets];
 function clearListFilters(){
  for(const {id} of listFilters)if($(id))$(id).value='';
+ reviewRoute='';
+ syncCollectionAddress();
  closeFacetPicker();
 }
 function listFacetLabel(facet,value){
  if(value.startsWith('value:')){
   const text=value.slice(6);
-  if(facet.catalogField)return catalogDisplay(facet.catalogField,text);
-  const normalized=text.trim().replace(/\s+/gu,' ');
-  const [emptyGerman,emptyEnglish]=facet.emptyLabel||[];
-  if(normalized===emptyGerman||normalized===emptyEnglish)return L(
-   normalized===emptyGerman?'Gespeichert: „{0}“':'{0}',
-   normalized===emptyEnglish?'Saved value: “{0}”':'{0}',
-   text
-  );
-  return text;
+  if(facet.catalogField)return catalogLabel(facet.catalogField,text);
+  return text.trim().replace(/\s+/gu,' ')===facet.labels.empty?t`Gespeichert: „${text}“`:text;
  }
- return value?facet.labels[value]:L('Alle','All');
+ return value?facet.labels[value]:t('Alle');
 }
 function setListFacetValue(id,value){
  $(id).value=value;
@@ -426,14 +262,10 @@ function renderFacetOptions(picker){
  const choices=[...counts.keys()].filter(value=>value&&value!==facet.quickChoice);
  if(chosen&&chosen!==facet.quickChoice&&!choices.includes(chosen))choices.push(chosen);
  const entries=choices.map(value=>({value,label:listFacetLabel(facet,value),count:counts.get(value)||0}));
- const matches=entries.filter(({value,label})=>{
-  const raw=value.startsWith('value:')?value.slice(6):'';
-  const alias=facet.catalogField?catalogEnglish(facet.catalogField,raw):'';
-  return [String(label),raw,alias||''].some(text=>text.normalize('NFC').toLocaleLowerCase('de').includes(query));
- });
+ const matches=entries.filter(entry=>entry.label.normalize('NFC').toLocaleLowerCase('de').includes(query));
  matches.sort((a,b)=>Number(b.value===chosen)-Number(a.value===chosen)||
   Number(a.value==='empty'||a.value==='value:Unklar')-Number(b.value==='empty'||b.value==='value:Unklar')||
-  b.count-a.count||listCollator.compare(a.label,b.label)||compareExact(a.value,b.value));
+  b.count-a.count||listCollator.compare(a.label,b.label)||compareExact(a.label,b.label));
  if(search)search.hidden=choices.length<=facetPageSize&&!query&&
   !['employer-filter','location-filter'].includes(facet.id)&&search!==document.activeElement;
  clear.hidden=!chosen;
@@ -442,9 +274,9 @@ function renderFacetOptions(picker){
  const start=picker.page*facetPageSize,end=Math.min(start+facetPageSize,matches.length);
  options.replaceChildren(...matches.slice(start,end).map(({value,label,count})=>{
   const button=el('button',undefined,'facet-option');
-  button.type='button';button.dataset.facetValue=value;uiAttr(button,'title',label);
+  button.type='button';button.dataset.facetValue=value;button.title=label;
   button.setAttribute('aria-pressed',String(value===chosen));
-  button.append(el('span',label,'facet-option-name'),el('span',CockpitLocale.number(count),'facet-option-count'));
+  button.append(el('span',label,'facet-option-name'),el('span',count,'facet-option-count'));
   button.addEventListener('click',()=>{
    setListFacetValue(facet.id,value===chosen?'':value);
    closeFacetPicker({restoreFocus:true});refreshListQuery();
@@ -453,17 +285,17 @@ function renderFacetOptions(picker){
  }));
  options.scrollTop=0;
  notice.hidden=matches.length>0;
- uiText(notice,query?L('Keine passenden Werte.','No matching values.'):L('Keine Werte vorhanden.','No values available.'));
+ notice.textContent=query?t('Keine passenden Werte.'):t('Keine Werte vorhanden.');
  pages.hidden=!lastPage;
  previous.disabled=picker.page===0;
  next.disabled=picker.page===lastPage;
- const [first,last,total]=[start+1,end,matches.length].map(count=>CockpitLocale.number(count));
- uiText(range,L('{0}–{1} von {2}','{0}–{1} of {2}',first,last,total));
+ range.textContent=start+1+'–'+end+t(' von ')+matches.length;
 }
 function mountFacetPicker(facet){
  const root=document.querySelector('[data-facet="'+facet.id+'"]');
+ if(!root)return; // Quick filters can have their own hidden input.
  const control=el('input'),trigger=el('button',facet.label,'facet-trigger'),panel=el('div',undefined,'facet-popover');
- const clear=el('button',L('Filter entfernen','Remove filter'),'facet-clear'),options=el('div',undefined,'facet-options');
+ const clear=el('button',t('Filter entfernen'),'facet-clear'),options=el('div',undefined,'facet-options');
  const notice=el('p',undefined,'facet-notice'),pages=el('div',undefined,'facet-pages');
  const previous=el('button','‹'),next=el('button','›'),range=el('span');
  const search=facet.search?el('input',undefined,'facet-search'):null;
@@ -475,16 +307,15 @@ function mountFacetPicker(facet){
  panel.setAttribute('role','group');panel.setAttribute('aria-labelledby',trigger.id);
  clear.type='button';clear.hidden=true;pages.hidden=true;
  previous.type=next.type='button';
- uiAttr(previous,'aria-label',L('Vorherige Werte','Previous values'));
- uiAttr(next,'aria-label',L('Weitere Werte','More values'));
+ previous.setAttribute('aria-label',t('Vorherige Werte'));
+ next.setAttribute('aria-label',t('Weitere Werte'));
  range.setAttribute('aria-live','polite');
  pages.append(previous,range,next);
  notice.setAttribute('role','status');
  const picker={facet,root,control,trigger,panel,clear,search,options,notice,pages,previous,next,range,page:0};
  if(search){
-  search.id=facet.id+'-search';search.type='search';
-  uiAttr(search,'placeholder',L('{0} …','{0} …',facet.search));
-  uiAttr(search,'aria-label',facet.search);
+  search.id=facet.id+'-search';search.type='search';search.placeholder=facet.search;
+  search.setAttribute('aria-label',facet.search.replace(' …',''));
   search.addEventListener('input',()=>{picker.page=0;renderFacetOptions(picker);});
   search.addEventListener('keydown',event=>{
    if(event.key==='ArrowDown'&&options.firstElementChild){event.preventDefault();options.firstElementChild.focus();}
@@ -522,12 +353,16 @@ function mountFacetPicker(facet){
 }
 function renderFilterSummary(facets=currentJobList({includeFacets:true}).facets){
  renderedListFacets=facets;
+ const defaultOrder=$('sort').querySelector('[value="id"]');
+ const reversed=defaultOrder.selected&&reverseListSort;
+ defaultOrder.textContent=$('recommendation-filter').value
+  ? (reversed?t('Standard umgekehrt'):t('Standard'))
+  : (reversed?reverseSortLabels.id:sortLabels.get('id'));
  for(const {facet,control,trigger} of facetPickers.values()){
   const active=!!control.value&&control.value!==facet.quickChoice;
   trigger.classList.toggle('has-value',active);
-  uiAttr(trigger,'aria-label',active
-   ?L('{0}, aktiv: {1}','{0}, active: {1}',facet.label,listFacetLabel(facet,control.value))
-   :facet.label);
+  if(active)trigger.setAttribute('aria-label',facet.label+t(', aktiv: ')+listFacetLabel(facet,control.value));
+  else trigger.removeAttribute('aria-label');
  }
  if(openFacetPicker)renderFacetOptions(openFacetPicker);
  for(const button of document.querySelectorAll('[data-quick-filter]')){
@@ -536,26 +371,40 @@ function renderFilterSummary(facets=currentJobList({includeFacets:true}).facets)
   const pressed=$(filter.id).value===filter.value,needsCalendar=button.dataset.quickFilter==='due'&&!collectionCalendarDay();
   button.setAttribute('aria-pressed',String(pressed));
   button.disabled=needsCalendar&&!pressed;
-  uiAttr(button,'title',needsCalendar?L('Kalendertag fehlt','Calendar date unavailable'):'');
+  button.title=needsCalendar?t('Kalendertag fehlt'):'';
   const count=button.querySelector('[data-filter-count]');
-  if(count)uiText(count,needsCalendar?'–':CockpitLocale.number(facets.get(filter.id).get(filter.value)||0));
+  if(count)count.textContent=needsCalendar?'–':facets.get(filter.id).get(filter.value)||0;
+ }
+ const reviewToggle=$('review-list-toggle');
+ if(reviewToggle){
+  reviewToggle.hidden=!reviewList;
+  reviewToggle.replaceChildren(catalogIcon('M1.5 4h1m3 0H15M1.5 8h1m3 0H15M1.5 12h1m3 0H15','catalog-action-icon'),reviewList?.label||'');
+  reviewToggle.setAttribute('aria-pressed',String(!!activeReviewList()));
  }
  const active=listFilters.filter(({id})=>$(id)?.value.trim()),chips=$('filter-chips');
- $('active-filters').hidden=!active.length;
- $('reset-filters').hidden=active.length<2;
+ $('active-filters').hidden=!active.length&&!reviewRoute;
+ $('reset-filters').hidden=active.length<2&&!reviewRoute;
  chips.replaceChildren();
- for(const [index,facet] of active.entries()){
+ for(const facet of active){
   const {id,label}=facet;
   const control=$(id),value=control.value;
   const display=id==='search'?value.trim():listFacetLabel(facet,value);
-  const name=L('{0}: {1}','{0}: {1}',label,display),chip=el('button',undefined,'filter-chip');
-  chip.append(el('span',name,'chip-name'),el('span',' ×'));uiAttr(chip,'title',name);
-  chip.type='button';uiAttr(chip,'aria-label',L('{0} entfernen','Remove {0}',name));
-  chip.addEventListener('click',()=>{
-   control.value='';refreshListQuery();
-   (chips.children[index]||chips.lastElementChild||$('filter-toggle')).focus();
-  });chips.append(chip);
+  appendFilterChip(chips,label+': '+display,()=>{control.value='';});
  }
+ if(reviewRoute)appendFilterChip(chips,activeReviewList()?.label||t('Prüfliste'),()=>{
+  reviewRoute='';
+  syncCollectionAddress();
+ },reviewList&&reviewToggle?reviewToggle:$('search'));
+}
+function appendFilterChip(chips,name,remove,fallback=$('filter-toggle')){
+ const index=chips.children.length,chip=el('button',undefined,'filter-chip');
+ chip.append(el('span',name,'chip-name'),el('span',' ×'));chip.title=name;
+ chip.type='button';chip.setAttribute('aria-label',name+t(' entfernen'));
+ chip.addEventListener('click',()=>{
+  remove();refreshListQuery();
+  (chips.children[index]||chips.lastElementChild||fallback).focus();
+ });
+ chips.append(chip);
 }
 // A list card can point at a still-mounted editor. Returning to that editor
 // is a focus move, not a navigation or an opportunity to discard a draft.
@@ -584,18 +433,21 @@ function syncCollectionLayout(){
  view.querySelector('.list-pane').hidden=showDetail||comparisonOpen;
  const detail=$('detail');
  detail.hidden=!showDetail;
+ if(!showDetail)syncSavedAddress();
  $('comparison').hidden=showDetail||(!compareSelecting&&!comparisonOpen);
  $('compare-mode').setAttribute('aria-pressed',String(compareSelecting));
- uiText($('compare-mode').querySelector('span'),compareSelecting?L('Auswahl beenden','End selection'):L('Vergleichen','Compare'));
+ $('column-compare').textContent=compareSelecting?t('Beenden · ')+comparisonIds.length+'/3':t('Vergleichen');
+ $('column-compare').setAttribute('aria-pressed',String(compareSelecting));
+ $('compare-mode').querySelector('span').textContent=compareSelecting?t('Auswahl beenden'):t('Vergleichen');
  $('resume-detail').hidden=!selected||showDetail||!dirty;
  $('distribution-panel').hidden=!chart;
  const table=collectionPresentation==='list'&&!!$('job-list').querySelector('.job');
  $('collection-columns').hidden=!table;
  if(table){
-  $('catalog-results').setAttribute('role','table');uiAttr($('catalog-results'),'aria-label',L('Stellenübersicht','Job overview'));
+  $('catalog-results').setAttribute('role','table');$('catalog-results').setAttribute('aria-label',t('Stellenübersicht'));
   $('job-list').setAttribute('role','rowgroup');
  }else{
-  $('catalog-results').removeAttribute('role');uiAttr($('catalog-results'),'aria-label',null);
+  $('catalog-results').removeAttribute('role');$('catalog-results').removeAttribute('aria-label');
   $('job-list').removeAttribute('role');
  }
  $('job-list').hidden=chart;
@@ -611,35 +463,35 @@ function setCollectionPresentation(mode){
  collectionPresentation=mode;
  distributionLimit=8;
 }
-function collectionEmpty(){
+function collectionEmpty(total){
  const empty=el('div',undefined,'collection-empty'),populated=state.jobs.length>0;
  const active=listFilters.filter(({id})=>$(id)?.value.trim());
- let heading=populated?L('Keine Treffer','No results'):L('Noch keine Stellen','No jobs yet');
- let description=populated
-  ?L('Ändere die Suche oder entferne aktive Filter.','Change your search or remove active filters.')
-  :L('Erfasse deine erste Stelle, um mit der Sammlung zu beginnen.','Add your first job to start your collection.');
- let actionLabel=populated?L('Filter zurücksetzen','Reset filters'):L('Stelle hinzufügen','Add job');
- if(populated&&active.length===1){
+ let heading=populated?t('Keine Treffer'):t('Noch keine Stellen');
+ let description=populated?t('Ändere die Suche oder entferne aktive Filter.'):t('Erfasse deine erste Stelle, um mit der Sammlung zu beginnen.');
+ let actionLabel=populated?t('Filter zurücksetzen'):t('Stelle hinzufügen');
+ if(reviewRoute&&!total){
+  heading=activeReviewList()?t('Keine Stellen auf der Prüfliste'):t('Prüfliste nicht verfügbar');
+  description=activeReviewList()?t('Keine Stellen aus dieser Prüfliste sind in der Arbeitsdatei vorhanden.'):t('Für diesen Link ist keine Prüfliste in dieser Arbeitsdatei verfügbar.');
+  actionLabel=t('Alle Stellen anzeigen');
+ }else if(populated&&active.length===1&&!reviewRoute){
   const {id}=active[0],value=$(id).value;
   const emptyScopes={
-   yes:[L('Deine Merkliste ist leer','Your saved jobs list is empty'),
-    L('Mit „Merken“ legst du eine Stelle hier ab.','Select “Save” to add a job to this list.')],
-   pass:[L('Keine aussortierten Stellen','No jobs marked “Not a fit”'),
-    L('Hier findest du Stellen, für die du „Passt nicht“ gewählt hast.','Jobs you mark “Not a fit” appear here.')],
-   undecided:[L('Alle Stellen gesichtet','All jobs reviewed'),
-    L('Du kannst jede Entscheidung in der Stellenliste ändern.','You can change any decision in the job list.')],
+   yes:[t('Deine Merkliste ist leer'),t('Mit „Merken“ legst du eine Stelle hier ab.')],
+   pass:[t('Keine aussortierten Stellen'),t('Hier findest du Stellen, für die du „Passt nicht“ gewählt hast.')],
+   undecided:[t('Alle Stellen gesichtet'),t('Du kannst jede Entscheidung in der Stellenliste ändern.')],
   };
   const copy=id==='viewer-stars-filter'?emptyScopes[value]:
-   id==='followup-filter'&&value==='due'?[L('Keine fälligen Wiedervorlagen','No follow-ups due'),
-    L('Für heute oder früher ist keine gültige Wiedervorlage eingetragen.','There are no follow-up dates on or before today.')]:null;
-  if(copy){[heading,description]=copy;actionLabel=L('Alle Stellen anzeigen','Show all jobs');}
+   id==='followup-filter'&&value==='due'?[t('Keine fälligen Wiedervorlagen'),t('Für heute oder früher ist keine gültige Wiedervorlage eingetragen.')]:null;
+  if(copy){[heading,description]=copy;actionLabel=t('Alle Stellen anzeigen');}
  }
  const action=el('button',actionLabel);
  action.type='button';
  action.addEventListener('click',()=>{
-  if(populated)$('reset-filters').click();else $('new-tab').click();
+  if(populated||reviewRoute)$('reset-filters').click();else $('new-tab').click();
  });
- empty.append(el('h3',heading),el('p',description),action);
+ empty.append(el('h3',heading),el('p',description));
+ if(!populated&&!reviewRoute)empty.append(firstJobChoices({label:actionLabel}));
+ else empty.append(action);
  return empty;
 }
 function openDistributionGroup(facet,value){
@@ -652,15 +504,15 @@ function openDistributionGroup(facet,value){
  const target=$('job-list').querySelector('.job')||$('search');
  target.focus({preventScroll:true});revealInView(target);
 }
-const distributionPercentOptions={style:'percent',maximumFractionDigits:1};
-function renderDistribution(jobs){
+function renderDistribution(jobs,total){
  const facet=listFacets.find(item=>item.id===$('distribution-by').value);
+ const today=collectionCalendarDay();
  const activeValue=$(facet.id).value;
  const unknown=facet.catalogField?'value:Unklar':'empty';
  const counts=new Map();
  let overlapping=false,classified=0;
  for(const job of jobs){
-  const values=new Set(facet.values(job));
+  const values=new Set(facet.values(job,today));
   if(!activeValue&&values.size>1)overlapping=true;
   if([...values].some(value=>value!==unknown))classified++;
   // A second value in the same facet would replace the active filter.
@@ -669,31 +521,27 @@ function renderDistribution(jobs){
  const groups=[...counts].sort(([a,na],[b,nb])=>
   nb-na||listCollator.compare(listFacetLabel(facet,a),listFacetLabel(facet,b))||compareExact(a,b));
  const chart=$('distribution-chart'),fragment=document.createDocumentFragment();
- uiText($('distribution-title'),L('Stellen nach {0}','Jobs by {0}',facet.label));
+ const percent=new Intl.NumberFormat(language.locale,{style:'percent',maximumFractionDigits:1});
+ $('distribution-title').textContent=facet.id==='deadline-filter'?t('Bewerbungsfristen laut Quelle'):
+  t('Stellen nach ')+(language.code==='en'?facet.label.toLocaleLowerCase(language.locale):facet.label);
  const groupingNote=activeValue?
-  L(' · Aktiver Filter „{0}“. Gruppiere nach einem ungefilterten Merkmal, um die Treffer aufzuteilen.',
-   ' · Active filter “{0}”. Group by an unfiltered attribute to break down the results.',listFacetLabel(facet,activeValue)):
-  overlapping?L(' · Eine Stelle kann in mehreren Gruppen vorkommen.',' · A job can appear in more than one group.'):'';
- const groupCount=groups.length===1?L('1 Gruppe','1 group'):L('{0} Gruppen','{0} groups',CockpitLocale.number(groups.length));
- uiText($('distribution-summary'),jobs.length
-  ?L('{0} · {1}{2}','{0} · {1}{2}',collectionJobCount(jobs.length),groupCount,groupingNote)
-  :'');
+  t(' · Aktiver Filter „')+listFacetLabel(facet,activeValue)+t('“. Gruppiere nach einem ungefilterten Merkmal, um die Treffer aufzuteilen.'):
+  overlapping?t(' · Eine Stelle kann in mehreren Gruppen vorkommen.'):'';
+ $('distribution-summary').textContent=jobs.length?
+  jobs.length+' '+(jobs.length===1?t('Stelle'):t('Stellen'))+' · '+groups.length+' '+(groups.length===1?t('Gruppe'):t('Gruppen'))+groupingNote:'';
  for(const [value,count] of groups.slice(0,distributionLimit)){
   const name=listFacetLabel(facet,value),row=el('button',undefined,'distribution-row'),meter=el('meter');
   row.type='button';row.dataset.facetValue=value;
   if(value===unknown)row.classList.add('distribution-unknown');
   meter.min=0;meter.max=jobs.length;meter.value=count;meter.setAttribute('aria-hidden','true');
-  const localizedCount=CockpitLocale.number(count);
-  const groupShare=jobs.length===1?collectionJobCount(1):L('{0} von {1}','{0} of {1}',localizedCount,collectionJobCount(jobs.length));
-  uiAttr(row,'aria-label',L('{0} · {1} anzeigen','{0} · show {1}',name,groupShare));
-  const groupName=el('span',name,'distribution-name');uiAttr(groupName,'title',name);
-  const formattedPercent=CockpitLocale.number(count/jobs.length,distributionPercentOptions);
-  row.append(groupName,meter,el('span',localizedCount,'distribution-count'),el('span',formattedPercent,'distribution-value'),
+  row.setAttribute('aria-label',name+' · '+(jobs.length===1?t('1 Stelle'):count+t(' von ')+jobs.length+t(' Stellen'))+t(' anzeigen'));
+  const groupName=el('span',name,'distribution-name');groupName.title=name;
+  row.append(groupName,meter,el('span',count,'distribution-count'),el('span',percent.format(count/jobs.length),'distribution-value'),
    catalogIcon('m6 3 5 5-5 5','distribution-arrow'));
   row.addEventListener('click',()=>openDistributionGroup(facet,value));
   fragment.append(row);
  }
- if(!jobs.length)fragment.append(collectionEmpty());
+ if(!jobs.length)fragment.append(collectionEmpty(total));
  chart.replaceChildren(fragment);
  $('distribution-key').hidden=!jobs.length;
  const coverage=$('distribution-coverage');
@@ -703,28 +551,23 @@ function renderDistribution(jobs){
   const ring=el('div',undefined,'coverage-ring');
   ring.style.setProperty('--coverage',String(ratio*100)+'%');
   ring.setAttribute('aria-hidden','true');
-  ring.append(el('strong',L('{0} %','{0}%',Math.round(ratio*100))));
+  ring.append(el('strong',Math.round(ratio*100)+' %'));
   const details=el('div',undefined,'coverage-values');
   let description;
-  if(jobs.length===1){
-   if(facet.catalogField)description=classified
-    ?L('Diese Stelle lässt sich nach {0} einordnen.','This job can be grouped by the selected attribute ({0}).',facet.label)
-    :L('Die Einordnung nach {0} ist offen.','The selected attribute ({0}) is unclear for this job.',facet.label);
-   else description=classified
-    ?L('{0} ist bei dieser Stelle eingetragen.','This job has a value for {0}.',facet.label)
-    :L('Für diese Stelle fehlt eine Angabe zu {0}.','This job is missing a value for {0}.',facet.label);
+  if(facet.id==='deadline-filter'&&jobs.length>1){
+   description=t`Für ${classified} von ${jobs.length} Stellen ist eine Frist mit Quelle und Prüftag belegt.`;
+  }else if(jobs.length===1){
+   if(facet.catalogField)description=classified?t('Diese Stelle lässt sich nach ')+facet.label+t(' einordnen.'):t('Die Einordnung nach ')+facet.label+t(' ist offen.');
+   else description=classified?facet.label+t(' ist bei dieser Stelle eingetragen.'):t('Für diese Stelle fehlt eine Angabe zu ')+facet.label+'.';
   }else{
-   const share=L('{0} von {1}','{0} of {1}',CockpitLocale.number(classified),collectionJobCount(jobs.length));
-   description=facet.catalogField
-    ?L(classified===1?'{0} lässt sich nach {1} einordnen.':'{0} lassen sich nach {1} einordnen.',
-     '{0} can be grouped by the selected attribute ({1}).',share,facet.label)
-    :L('Bei {0} ist {1} eingetragen.',classified===1?'{0} has a value for {1}.':'{0} have a value for {1}.',share,facet.label);
+   const share=classified+t(' von ')+jobs.length+t(' Stellen');
+   description=facet.catalogField?share+(classified===1?t(' lässt'):t(' lassen'))+t(' sich nach ')+facet.label+t(' einordnen.')
+    :t('Bei ')+share+t(' ist ')+facet.label+t(' eingetragen.');
   }
-  details.append(el('h4',facet.catalogField?L('Einordnung','Classification'):L('Gespeicherte Angaben','Saved information')),el('p',description));
+  details.append(el('h4',facet.catalogField?t('Einordnung'):t('Gespeicherte Angaben')),el('p',description));
   const missing=jobs.length-classified;
   if(missing&&missing===counts.get(unknown)){
-   const filter=el('button',facet.catalogField?L('Unklare Stellen ansehen','Show jobs with unclear values')
-    :L('Stellen ohne Angabe ansehen','Show jobs with missing values'));
+   const filter=el('button',facet.catalogField?t('Unklare Stellen ansehen'):t('Stellen ohne Angabe ansehen'));
    filter.type='button';filter.addEventListener('click',()=>openDistributionGroup(facet,unknown));details.append(filter);
   }
   coverage.replaceChildren(ring,details);
@@ -734,9 +577,9 @@ function renderDistribution(jobs){
 let pendingSelectionId=null;
 let selectionConfirmation=null;
 const selectionActions={
- saved:{label:L('Merken','Save'),icon:'M4 2.5h8v11l-4-2.75-4 2.75z'},
- pass:{label:selectionLabels.pass,icon:'m4.5 4.5 7 7m0-7-7 7'},
- undecided:{label:L('Zurücksetzen','Reset'),icon:'M3 7h6.5a3 3 0 0 1 0 6H8M3 7l3-3M3 7l3 3'},
+ saved:{label:t('Merken'),icon:'M4 2.5h8v11l-4-2.75-4 2.75z'},
+ pass:{label:t('Passt nicht'),icon:'m4.5 4.5 7 7m0-7-7 7'},
+ undecided:{label:t('Zurücksetzen'),icon:'M3 7h6.5a3 3 0 0 1 0 6H8M3 7l3-3M3 7l3 3'},
 };
 function selectionControls(){return [...$('job-list').querySelectorAll('[data-selection-id]')];}
 function selectionFocus(control,decision){
@@ -751,15 +594,11 @@ function selectionTop(control){
  if(bounds.bottom>0&&bounds.top<window.innerHeight)return bounds.top;
 }
 function selectionContext(){
- return JSON.stringify([collectionPresentation,$('sort').value,reverseListSort,...listFilters.map(({id})=>$(id).value)]);
+ return JSON.stringify([reviewRoute,collectionPresentation,$('sort').value,reverseListSort,...listFilters.map(({id})=>$(id).value)]);
 }
 function selectionConfirmationMatches(confirmation){
  const job=state.jobs.find(item=>item.id===confirmation.id);
  return job?.personal_version===confirmation.version&&selectionOf(job)===confirmation.decision;
-}
-function selectionConfirmationDetail(confirmation){
- return confirmation.feedback||L('{0} · Aus aktuellem Filter entfernt.','{0} · Removed from the current results.',
-  selectionLabels[confirmation.decision]);
 }
 function renderSelectionConfirmation(){
  const confirmation=selectionConfirmation,panel=$('selection-confirmation'),jump=$('selection-confirmation-jump');
@@ -771,14 +610,18 @@ function renderSelectionConfirmation(){
  title.textContent=confirmation.title;title.title=confirmation.title;
  const employer=$('selection-confirmation-employer');
  employer.textContent=confirmation.employer;employer.title=confirmation.employer;employer.hidden=!confirmation.employer;
- uiText($('selection-confirmation-detail'),selectionConfirmationDetail(confirmation));
+ $('selection-confirmation-detail').textContent=confirmation.feedback||selectionLabels[confirmation.decision]+t(' · Aus aktuellem Filter entfernt.');
  $('selection-undo').hidden=confirmation.reload;
+ $('selection-undo').textContent=confirmation.noted?t('Sichtung rückgängig'):t('Rückgängig');
+ const note=$('selection-reason'),job=state.jobs.find(item=>item.id===confirmation.id);
+ note.hidden=confirmation.reload||confirmation.decision!=='saved'||confirmation.noted;
+ note.textContent=job?.personal.notes?.trim()?t('Notiz öffnen'):t('Grund notieren');
  $('selection-reload').hidden=!confirmation.reload;
  panel.hidden=false;
  const anchor=confirmationAnchor(confirmation.index);
  if(anchor&&jump?.parentElement!==anchor){
   jump?.remove();
-  const button=el('button',L('Zur letzten Sichtung','Go to latest review'),'selection-confirmation-jump');
+  const button=el('button',t('Zur letzten Sichtung'),'selection-confirmation-jump');
   button.type='button';button.id='selection-confirmation-jump';
   button.addEventListener('click',event=>{
    if(!selectionConfirmation||busy||ignoreSelectionClick(event))return;
@@ -794,7 +637,7 @@ function focusSelectionConfirmation(){
 function clearSelectionConfirmation(){
  selectionConfirmation=null;renderSelectionConfirmation();
 }
-function announceSelection(text){uiText($('selection-announcement'),text);}
+function announceSelection(text){$('selection-announcement').textContent=text;}
 function confirmationAnchor(index){
  const controls=selectionControls();
  return controls[Math.min(index,controls.length-1)];
@@ -828,8 +671,8 @@ function showSelectionRecovery(control){
  setSelectionDisabled(control,true);
  control.querySelector('.selection-feedback')?.remove();
  const notice=el('div',undefined,'selection-feedback');
- const retry=el('button',L('Stand neu laden','Reload workspace'));retry.type='button';
- notice.append(el('span',L('Gespeicherte Auswahl prüfen. ','Check the saved selection. ')),retry);control.append(notice);
+ const retry=el('button',t('Stand neu laden'));retry.type='button';
+ notice.append(el('span',t('Gespeicherte Auswahl prüfen. ')),retry);control.append(notice);
  retry.addEventListener('click',async event=>{
   if(busy||!retry.isConnected||ignoreSelectionClick(event))return;
   const index=selectionControls().indexOf(control);
@@ -838,11 +681,11 @@ function showSelectionRecovery(control){
   try{
    await load();
    if(selected===id&&!dirty)renderDetail();
-   message(L('Gespeicherte Auswahl geladen.','Saved selection loaded.'));
+   message(t('Gespeicherte Auswahl geladen.'),'status');
    restoreSelection(id,index,{top,focus:document.activeElement===document.body});
   }catch(error){
-   const reason=L('Stand konnte nicht geladen werden. {0}','Could not reload the workspace. {0}',localizedError(error));
-   uiText(notice.firstElementChild,L('{0} ','{0} ',reason));message(reason);
+   const reason=t('Stand konnte nicht geladen werden. ')+error.message;
+   notice.firstElementChild.textContent=reason+' ';message(reason);
   }finally{
    busy=false;retry.disabled=false;
    if(retry.isConnected&&document.activeElement===document.body)retry.focus({preventScroll:true});
@@ -862,22 +705,13 @@ function reportSelection(control,text){
  if(!control?.isConnected)return;
  let note=control.querySelector('.selection-feedback');
  if(!note){note=el('p',undefined,'selection-feedback');control.append(note);}
- uiText(note,text);
-}
-async function requestSelection(id,version,decision){
- const receipt=await api('/api/selection',{id,version,decision});
- if(receipt?.id!==id||receipt.version!==version+1||receipt.decision!==decision)throw newUiError(
-  L('Die Speicherbestätigung ist unvollständig.','The save confirmation is incomplete.')
- );
- return receipt;
+ note.textContent=text;
 }
 async function writeSelection(job,control,decision,undo){
  const {id,personal_version:version}=job;
- if(busy||!control.isConnected||uncertainSelections.has(id)||decision===selectionOf(job))return;
- if(selected===id&&dirty){reportSelection(control,L('Öffne zuerst deinen Entwurf und speichere oder verwirf die Änderungen.',
-  'Open your draft and save or discard your changes first.'));return;}
- if(!knownVersion(version)){reportSelection(control,L('Die persönliche Version fehlt. Lade den Arbeitsstand neu.',
-  'The personal version is missing. Reload the workspace.'));return;}
+ if(busy||!control.isConnected||unconfirmedPersonal.has(id)||decision===selectionOf(job))return;
+ if(selected===id&&dirty){reportSelection(control,t('Öffne zuerst deinen Entwurf und speichere oder verwirf die Änderungen.'));return;}
+ if(!knownVersion(version)){reportSelection(control,t('Die persönliche Version fehlt. Lade den Arbeitsstand neu.'));return;}
  const index=undo?.index??selectionControls().indexOf(control),previous=selectionOf(job);
  if(undo){$('selection-undo').disabled=true;$('selection-dismiss').disabled=true;}
  else{clearSelectionConfirmation();setSelectionDisabled(control,true);}
@@ -888,30 +722,30 @@ async function writeSelection(job,control,decision,undo){
   const focus=document.activeElement===document.body||control.contains(document.activeElement);
   // Clearing a warning or removing a filtered row can change the content above the selection.
   const top=selectionTop(undo?confirmationAnchor(index):control);
-  Object.assign(job,{selection:decision,favorite:decision==='saved',personal_version:receipt.version});
+  Object.assign(job,confirmedSelection(job,receipt));
   pendingSelectionId=null;
   clearSelectionConfirmation();message('');
   const filtered=renderList();renderToday();renderOverview();
   const {title=id,employer=''}=job.research,name=[title,employer].filter(Boolean).join(' · ')||id;
-  if(undo)announceSelection(L('Rückgängig gemacht · {0} · {1}','Undone · {0} · {1}',name,selectionLabels[decision]));
+  if(undo)announceSelection(t('Rückgängig gemacht · ')+name+' · '+selectionLabels[decision]);
   else if(activeIndex>=0&&!filtered.some(item=>item.id===id)){
    selectionConfirmation={id,name,title,employer,previous,decision,version:receipt.version,index:activeIndex,context:selectionContext(),reload:false};
    renderSelectionConfirmation();
-   const jump=$('selection-confirmation-jump')?L(' „Zur letzten Sichtung“ führt dorthin.',
-    ' Select “Go to latest review” to reach it.'):'';
-   announceSelection(L('{0} · {1} Rückgängig ist verfügbar.{2}','{0} · {1} Undo is available.{2}',
-    name,selectionConfirmationDetail(selectionConfirmation),jump));
+   announceSelection(name+' · '+$('selection-confirmation-detail').textContent+t(' Rückgängig ist verfügbar.')+
+    ($('selection-confirmation-jump')?t(' „Zur letzten Sichtung“ führt dorthin.'):''));
   }
   if(selected===id&&!dirty)renderDetail();
   const moveFocus=focus||document.activeElement===document.body;
   restoreSelection(id,activeIndex<0?index:activeIndex,{top,focus:moveFocus,decision:decision==='undecided'?previous:decision});
   if(undo&&moveFocus&&top===undefined)revealInView(document.activeElement);
+  rememberListPlace(confirmationAnchor(activeIndex)?.dataset.selectionId,{decision:true});
  }catch(error){
   const current=selectionControls().find(item=>item.dataset.selectionId===id);
   const restore=current===control&&(document.activeElement===document.body||control.contains(document.activeElement));
   if(!definiteWriteRejection(error)||error.status===409){
-   uncertainSelections.add(id);
-   const reason=L('Die aktuelle Auswahl muss neu geladen werden. {0}','Reload the current selection. {0}',localizedError(error));
+   unconfirmedPersonal.add(id);
+   if(selected===id&&!dirty)renderDetail();
+   const reason=t('Die aktuelle Auswahl muss neu geladen werden. ')+error.message;
    if(undo&&selectionConfirmation===undo){
     undo.reload=true;reportSelection(control,reason);
     if(document.activeElement===document.body||control.contains(document.activeElement))$('selection-reload').focus({preventScroll:true});
@@ -922,7 +756,7 @@ async function writeSelection(job,control,decision,undo){
    }
   }else{
    if(current)setSelectionDisabled(current,false);
-   reportSelection(undo?control:current,localizedError(error));
+   reportSelection(undo?control:current,error.message);
    if(restore)selectionFocus(current,decision)?.focus({preventScroll:true});
   }
  }finally{
@@ -934,8 +768,7 @@ $('selection-undo').addEventListener('click',event=>{
  const confirmation=selectionConfirmation;
  if(busy||!confirmation||confirmation.reload||ignoreSelectionClick(event)||$('selection-confirmation').closest('[hidden]'))return;
  if(!selectionConfirmationMatches(confirmation)){
-  clearSelectionConfirmation();announceSelection(L('Die Auswahl hat sich geändert. Rückgängig ist nicht mehr verfügbar.',
-   'The selection has changed. Undo is no longer available.'));
+  clearSelectionConfirmation();announceSelection(t('Die Auswahl hat sich geändert. Rückgängig ist nicht mehr verfügbar.'));
   restoreSelection(confirmation.id,confirmation.index);
   return;
  }
@@ -951,14 +784,12 @@ $('selection-reload').addEventListener('click',async event=>{
   await load();
   if(selected===id&&!dirty)renderDetail();
   const job=state.jobs.find(item=>item.id===id);
-  const reason=job?L('Gespeicherte Auswahl geladen · {0} · {1}','Saved selection loaded · {0} · {1}',name,selectionLabels[selectionOf(job)])
-   :L('Die Stelle ist im geladenen Stand nicht verfügbar.','The job is unavailable in the reloaded workspace.');
+  const reason=job?t('Gespeicherte Auswahl geladen · ')+name+' · '+selectionLabels[selectionOf(job)]:t('Die Stelle ist im geladenen Stand nicht verfügbar.');
   const focus=document.activeElement===document.body||document.activeElement===button;
   clearSelectionConfirmation();message(reason);
   restoreSelection(id,index,{top,focus});
  }catch(error){
-  reportSelection($('selection-confirmation'),L('Stand konnte nicht geladen werden. {0}',
-   'Could not reload the workspace. {0}',localizedError(error)));
+  reportSelection($('selection-confirmation'),t('Stand konnte nicht geladen werden. ')+error.message);
  }finally{
   busy=false;button.disabled=false;
   if(!button.closest('[hidden]')&&document.activeElement===document.body)button.focus({preventScroll:true});
@@ -970,16 +801,101 @@ $('selection-dismiss').addEventListener('click',event=>{
  clearSelectionConfirmation();
  restoreSelection(confirmation.id,confirmation.index,{decision:confirmation.decision});
 });
+$('selection-reason').addEventListener('click',event=>{
+ const receipt=selectionConfirmation;
+ if(!receipt||receipt.reload||receipt.decision!=='saved'||ignoreSelectionClick(event)||!selectionConfirmationMatches(receipt))return;
+ openScreeningNote(state.jobs.find(item=>item.id===receipt.id),false,receipt);
+});
+// Use the full versioned notes editor. A saved job may already be outside the
+// filter, so remember the visible neighbour, not just the edited job's ID.
+function openScreeningNote(job,comparison,receipt){
+ if(busy||!job||selectionOf(job)!=='saved'||!mayLeave())return;
+ const origin={jobId:job.id,view:comparison?'comparison':'screening',screening:true,receipt};
+ if(comparison)origin.position=comparisonPosition();
+ else{
+  const controls=selectionControls();
+  origin.index=receipt?.index??controls.findIndex(control=>control.dataset.selectionId===job.id);
+  const anchor=confirmationAnchor(origin.index);
+  origin.anchor=anchor?.dataset.selectionId;origin.top=selectionTop(anchor);
+  rememberCollectionScroll();
+  rememberListPlace(origin.anchor,{decision:true});
+ }
+ dirty=false;detailOrigin=origin;selected=job.id;
+ comparisonOpen=false;collectionDetailOpen=true;
+ renderList();renderDetail();revealDetail();
+ const notes=$('personal-notes');
+ notes.placeholder=t('Was interessiert dich an dieser Stelle?');
+ openDetailTask('notes',notes,{block:'center'});
+ notes.setSelectionRange(notes.value.length,notes.value.length);
+}
 $('selection-confirmation').addEventListener('keydown',event=>{
  if(event.key==='Enter'&&event.repeat)event.preventDefault();
 });
 $('job-list').addEventListener('focusin',event=>keepSelectionAboveConfirmation(event.target));
-function createInterestAction(job){
+function comparisonControl(id){
+ return [...$('comparison').querySelectorAll('[data-selection-id]')].find(item=>item.dataset.selectionId===id);
+}
+function comparisonPosition(){
+ const section=$('comparison'),table=section.querySelector('.comparison-scroll');
+ const {scrollTop,scrollLeft}=table,outer=section.scrollTop;
+ return ()=>{
+  const current=section.querySelector('.comparison-scroll');
+  if(current){current.scrollLeft=scrollLeft;current.scrollTop=scrollTop;}
+  section.scrollTop=outer;
+ };
+}
+let lastComparisonDecision=null;
+function compareRecovery(group,job){
+ setSelectionDisabled(group,true);
+ const check=dashboardButton(t('Stand prüfen'),async()=>{
+  if(busy)return;
+  const restore=comparisonPosition();
+  busy=true;check.disabled=true;
+  try{
+   await load();restore();
+   if(selected===job.id&&!dirty)renderDetail();
+   selectionFocus(comparisonControl(job.id))?.focus({preventScroll:true});
+  }catch(error){reportSelection(group,error.message);}
+  finally{busy=false;check.disabled=false;}
+ });
+ group.append(check);
+}
+async function decideInComparison(job,control,decision,undo=false){
+ const {id,personal_version:version}=job;
+ if(busy||!control.isConnected||!comparisonOpen||unconfirmedPersonal.has(id)||!knownVersion(version))return;
+ if(selected===id&&dirty){reportSelection(control,t('Bitte zuerst die offenen Eingaben dieser Stelle sichern.'));return;}
+ const previous=selectionOf(job),restore=comparisonPosition();
+ busy=true;setSelectionDisabled(control,true);
+ try{
+  const receipt=await requestSelection(id,version,decision);
+  Object.assign(job,confirmedSelection(job,receipt));
+  lastComparisonDecision=undo?null:{id,decision,previous,version:receipt.version};
+  clearSelectionConfirmation();
+  renderList();renderToday();renderOverview();restore();
+  if(selected===id&&!dirty)renderDetail();
+  const updated=comparisonControl(id);
+  const target=updated?.querySelector('.compare-undo')||selectionFocus(updated,decision);
+  target?.focus({preventScroll:true});
+  rememberListPlace();
+ }catch(error){
+  if(!definiteWriteRejection(error)||error.status===409){
+   lastComparisonDecision=null;unconfirmedPersonal.add(id);
+   if(selected===id&&!dirty)renderDetail();
+   renderList();restore();
+   const updated=comparisonControl(id);
+   reportSelection(updated,t('Sichtung unklar. Gespeicherten Stand prüfen.'));
+   updated?.querySelector('button:not(:disabled)')?.focus({preventScroll:true});
+  }else{
+   setSelectionDisabled(control,false);reportSelection(control,error.message);
+  }
+ }finally{busy=false;}
+}
+function createInterestAction(job,comparison=false){
  const selection=selectionOf(job),name=[job.research.title,job.research.employer].filter(Boolean).join(' · ');
- const control=el('div',undefined,'catalog-actions'),card=collectionPresentation==='cards';
+ const control=el('div',undefined,'catalog-actions'),card=!comparison&&collectionPresentation==='cards';
  control.dataset.selectionId=job.id;control.dataset.decision=selection;
  control.setAttribute('role','group');
- uiAttr(control,'aria-label',L('Meine Auswahl für {0} · {1}','My selection for {0} · {1}',name,selectionLabels[selection]));
+ control.setAttribute('aria-label',t('Meine Auswahl für ')+name+' · '+selectionLabels[selection]);
  let options=['saved','pass'];
  if(card&&selection!=='undecided'){
   control.append(el('span',selectionLabels[selection],'catalog-action-state'));
@@ -994,52 +910,75 @@ function createInterestAction(job){
   if(undoInPlace){
    const status=selectionLabels[selection];
    const label=el('span',status,'catalog-action-label');
-   label.append(el('small',L('Aufheben','Undo')));
+   label.append(el('small',t('Aufheben')));
    button.append(label);
-   uiAttr(button,'aria-label',L('{0} · Auswahl aufheben und auf „Offen“ setzen',
-    '{0} · Clear selection and mark as unreviewed',status));
+   button.setAttribute('aria-label',status+t(' · Auswahl aufheben und auf „Offen“ setzen'));
   }else{
-   button.append(el('span',action.label));
-   if(decision==='undecided')uiAttr(button,'aria-label',L('Zurücksetzen auf „Offen“','Reset to unreviewed'));
+   button.append(action.label);
+   if(decision==='undecided')button.setAttribute('aria-label',t('Zurücksetzen auf „Offen“'));
   }
   button.addEventListener('click',event=>{
-   if(!ignoreSelectionClick(event))writeSelection(job,control,decision);
+   if(ignoreSelectionClick(event))return;
+   if(comparison)decideInComparison(job,control,decision);
+   else writeSelection(job,control,decision);
   });
   control.append(button);
  }
  control.addEventListener('keydown',event=>{
   if(event.key==='Enter'&&event.repeat)event.preventDefault();
  });
+ if(comparison){
+  if(unconfirmedPersonal.has(job.id))compareRecovery(control,job);
+  else if(lastComparisonDecision?.id===job.id&&selectionConfirmationMatches(lastComparisonDecision)){
+   const undo=lastComparisonDecision;
+   control.append(dashboardButton(undo.noted?t('Sichtung rückgängig'):t('Rückgängig'),event=>{
+    if(!ignoreSelectionClick(event)&&selectionConfirmationMatches(undo))decideInComparison(job,control,undo.previous,true);
+   },'compare-undo'));
+   if(undo.decision==='saved'&&!undo.noted){
+    control.append(dashboardButton(job.personal.notes?.trim()?t('Notiz öffnen'):t('Grund notieren'),
+     ()=>openScreeningNote(job,true,undo),'screening-note'));
+   }
+  }
+ }
  if(pendingSelectionId===job.id)setSelectionDisabled(control,true);
  return control;
 }
 function catalogTerms(job){
- const terms=new Map();
- for(const field of ['schedule','employment','contract']){
-  for(const value of catalogLabels(job,field)){
-   if(value!=='Unklar'&&!terms.has(value))terms.set(value,catalogDisplay(field,value));
-  }
- }
- return [...terms.values()];
+ return [...new Set(['schedule','employment','contract'].flatMap(field=>catalogLabels(job,field)))]
+  .filter(value=>value!=='Unklar').map(value=>t(value));
 }
 function catalogDate(value){
  const date=CockpitPlanning.isoDate(value);
- return date?CockpitLocale.formatDate(date):value;
+ return date?language.day(date):value;
+}
+function applicationCaption(personal){
+ return CockpitPlanning.recordedApplication({personal},collectionCalendarDay())?t('Beworben am'):t('Bewerbungsdatum');
+}
+function applicationText(personal){
+ return personal.applied_on?.trim()?applicationCaption(personal)+' '+catalogDate(personal.applied_on):'';
+}
+function futureApplicationHint(value){
+ const date=CockpitPlanning.isoDate(value),today=collectionCalendarDay();
+ return today&&date>today?t('Ab diesem Tag zählt die Bewerbung als erfolgt. Nutze für einen geplanten Versand die Wiedervorlage.'):'';
 }
 function catalogProgress(personal){
  const progress=el('span',undefined,'job-progress');
  if(personal.application_status?.trim()){
   const status=el('span',personal.application_status,'status');
   status.title=personal.application_status;
-  progress.append(el('span',L('Mein Status ','My status '),'sr-only'),status);
+  progress.append(el('span',t('Mein Status '),'sr-only'),status);
+ }
+ if(personal.applied_on?.trim()){
+  const date=el('span',applicationText(personal),'job-applied');
+  date.title=personal.applied_on;progress.append(date);
  }
  for(const [value,label,className] of [
-  [personal.priority,L('Priorität ','Priority '),'job-priority'],
-  [personal.followup_on,L('Wiedervorlage ','Follow-up '),'job-followup']
+  [personal.priority,t('Priorität'),'job-priority'],
+  [personal.followup_on,t('Wiedervorlage'),'job-followup']
  ]){
   if(!value?.trim())continue;
   const field=el('span',undefined,className);
-  field.append(el('span',label,'job-field-label'),el('span',className==='job-followup'?catalogDate(value):value));
+  field.append(el('span',label+' ','job-field-label'),el('span',className==='job-followup'?catalogDate(value):value));
   field.title=value;
   progress.append(field);
  }
@@ -1049,15 +988,16 @@ function catalogProgress(personal){
 // the basis of filtering, while the wording can explain a limit or an alternative.
 function catalogReading(job){
  const {research}=job;
- const known=field=>catalogLabels(job,field).filter(value=>value!=='Unklar').map(value=>catalogDisplay(field,value));
- const terms=catalogTerms(job);
+ const locations=catalogLabels(job,'location'),models=catalogLabels(job,'work_model');
+ const known=values=>values.filter(value=>value!=='Unklar');
+ const terms=catalogTerms(job),employment=research.employment?.trim(),hours=research.hours?.trim();
  return {
-  place:CockpitLocale.join(known('location'))||research.location?.trim()||'',
-  model:research.work_model?.trim()||CockpitLocale.join(known('work_model'),' / '),
+  place:research.location?.trim()||known(locations).join(' · '),
+  model:research.work_model?.trim()||known(models).map(value=>t(value)).join(' / '),
   terms,
-  employment:terms.length?'':research.employment?.trim(),
-  hours:/\d\s*(?:h\b|std\b|stunden|wochenstunden|%)/i.test(research.hours||'')?research.hours:'',
-  salary:/€|£|\$|\b(?:EUR|Euro|CHF|USD|GBP|Entgeltgruppe|Tarifgruppe|TV[oö]D|TV-L|Fixgehalt|Provision|Stundenlohn)\b/i.test(research.salary||'')?research.salary:'',
+  employment:terms.includes(employment)?'':employment,
+  hours:terms.includes(hours)||hours===employment?'':hours,
+  salary:research.salary?.trim(),
   deadline:catalogDate(CockpitPlanning.sourcedDeadline(research))
  };
 }
@@ -1065,11 +1005,10 @@ function catalogSource(research){
  if(!research.url)return null;
  const source=safeLink(research.url,'');
  if(source.tagName!=='A')return null;
- const label=L('Originalanzeige öffnen · {0} · {1} (neuer Tab)','Open original posting · {0} · {1} (new tab)',
-  research.title,research.employer);
+ const label=t('Originalanzeige öffnen · ')+research.title+' · '+research.employer+t(' (neuer Tab)');
  source.className='catalog-source';
- uiAttr(source,'title',label);uiAttr(source,'aria-label',label);
- source.append(el('span',L('Anzeige','Posting')));
+ source.title=label;source.setAttribute('aria-label',label);
+ source.append(el('span',t('Anzeige')));
  source.append(catalogIcon('M3 12.5 12.5 3m-7 0h7v7','catalog-source-icon'));
  return source;
 }
@@ -1078,6 +1017,17 @@ function listCell(className){
  cell.setAttribute('role','cell');
  return cell;
 }
+function addScreeningNote(host,job,why){
+ // Keep row height and keyboard order stable when a single click marks an
+ // inline result. The filtered-out receipt and comparison offer the shortcut.
+ if($('viewer-stars-filter').value!=='yes'||selectionOf(job)!=='saved'||!knownVersion(job.personal_version))return;
+ const label=job.personal.notes?.trim()?t('Notiz öffnen'):t('Grund notieren');
+ const note=dashboardButton(label,()=>openScreeningNote(job,false),'screening-note');
+ if(job.personal.notes?.trim()&&why?.key!=='notes'){
+  note.append(el('span',noteExcerpt(job),'note-excerpt'));
+ }
+ host.append(note);
+}
 function catalogListBody(job,button,why,facts){
  const {research,personal}=job;
  const identity=listCell('list-identity'),name=el('div',undefined,'list-name');
@@ -1085,7 +1035,7 @@ function catalogListBody(job,button,why,facts){
  if(mark)identity.append(mark);
  const title=el('strong',research.title);
  button.append(title);button.title=research.title;
- uiAttr(button,'aria-label',L('{0} · {1} · Details öffnen','{0} · {1} · Open details',research.title,research.employer));
+ button.setAttribute('aria-label',research.title+' · '+research.employer+t(' · Details öffnen'));
  const company=el('div',undefined,'list-employer');
  company.append(el('span',research.employer,'job-organization'));
  const source=catalogSource(research);
@@ -1094,25 +1044,22 @@ function catalogListBody(job,button,why,facts){
  const progress=catalogProgress(personal);
  if(progress.childElementCount)name.append(progress);
  if(why)name.append(el('p',why.text,'search-context'));
+ addScreeningNote(name,job,why);
  identity.append(name);
  const work=listCell('list-workplace');
- const placeLabel=facts.place||L('Ort offen','Location unknown');
- const modelLabel=facts.model||L('Arbeitsmodell offen','Work arrangement unknown');
- const location=el('span',placeLabel,'job-location'),model=el('span',modelLabel,'job-model-value');
- uiAttr(location,'title',placeLabel);uiAttr(model,'title',modelLabel);
+ const location=el('span',facts.place||t('Ort offen'),'job-location');
+ const model=el('span',facts.model||t('Arbeitsmodell offen'),'job-model-value');
+ location.title=location.textContent;model.title=model.textContent;
  work.append(location,model);
  const conditions=listCell('list-conditions');
- if(facts.terms.length)conditions.append(el('span',CockpitLocale.join(facts.terms),'job-terms'));
- else if(facts.employment)conditions.append(el('span',facts.employment,'list-employment'));
+ if(facts.terms.length)conditions.append(el('span',facts.terms.join(' · '),'job-terms'));
+ if(facts.employment)conditions.append(el('span',facts.employment,'list-employment'));
  for(const value of [facts.hours,facts.salary]){
   if(!value)continue;
   const detail=el('span',value,'list-condition-detail');detail.title=value;conditions.append(detail);
  }
- if(facts.deadline)conditions.append(el('span',L('Bewerbungsfrist {0}','Application deadline {0}',facts.deadline),'list-deadline'));
- if(!conditions.childElementCount){
-  const fallback=research.hours?.trim()||research.salary?.trim();
-  conditions.append(el('span',fallback||L('Keine Angabe','No information'),fallback?'list-condition-detail':'job-missing'));
- }
+ if(facts.deadline)conditions.append(el('span',t('Bewerbungsfrist ')+facts.deadline,'list-deadline'));
+ if(!conditions.childElementCount)conditions.append(el('span',t('Keine Angabe'),'job-missing'));
  const cells=document.createDocumentFragment();
  cells.append(identity,work,conditions);
  return cells;
@@ -1128,10 +1075,10 @@ function companyMark(name){
  mark.setAttribute('aria-hidden','true');
  return mark;
 }
-function cardFact(list,label,value){
+function cardFact(list,label,value,className){
  if(!value)return;
  const row=el('div',undefined,'catalog-fact');
- row.append(el('dt',label),el('dd',value));
+ row.append(el('dt',label),el('dd',value,className));
  list.append(row);
 }
 function catalogCard(job,button,why,reading){
@@ -1148,7 +1095,7 @@ function catalogCard(job,button,why,reading){
  const heading=el('h3',undefined,'catalog-card-title');
  button.textContent=research.title;
  button.title=research.title;
- uiAttr(button,'aria-label',L('{0} · {1} · Details öffnen','{0} · {1} · Open details',research.title,research.employer));
+ button.setAttribute('aria-label',research.title+' · '+research.employer+t(' · Details öffnen'));
  heading.append(button);
  body.append(head,heading);
  const terms=reading.terms;
@@ -1158,27 +1105,35 @@ function catalogCard(job,button,why,reading){
   body.append(tags);
  }
  const facts=el('dl',undefined,'catalog-facts');
- cardFact(facts,L('Arbeitsort','Work location'),reading.place);
- cardFact(facts,labels.work_model,reading.model);
- cardFact(facts,L('Beschäftigung','Employment'),reading.employment);
- cardFact(facts,labels.hours,reading.hours);
- cardFact(facts,labels.salary,reading.salary);
- cardFact(facts,L('Bewerbungsfrist','Application deadline'),reading.deadline);
+ cardFact(facts,t('Arbeitsort'),reading.place);
+ cardFact(facts,t('Arbeitsmodell'),reading.model,'job-model-value');
+ cardFact(facts,t('Beschäftigung'),reading.employment);
+ cardFact(facts,t('Arbeitszeit'),reading.hours);
+ cardFact(facts,t('Gehalt'),reading.salary);
+ cardFact(facts,t('Bewerbungsfrist'),reading.deadline);
  if(facts.childElementCount)body.append(facts);
  if(why)body.append(el('p',why.text,'search-context'));
- else if(research.requirements?.trim()){
+ if(!why&&research.requirements?.trim()&&!($('viewer-stars-filter').value==='yes'&&personal.notes?.trim())){
   const excerpt=el('div',undefined,'catalog-excerpt');
-  excerpt.append(el('span',labels.requirements,'catalog-caption'),el('p',research.requirements));
+  excerpt.append(el('span',t('Anforderungen'),'catalog-caption'),el('p',research.requirements));
   body.append(excerpt);
  }
  const progress=catalogProgress(personal);
  if(personal.next_step?.trim()){
   const next=el('span',undefined,'job-next-step');
-  next.append(el('span',L('Nächster Schritt ','Next step '),'job-field-label'),el('span',personal.next_step));
+  next.append(el('span',t('Nächster Schritt '),'job-field-label'),el('span',personal.next_step));
   progress.append(next);
  }
  if(progress.childElementCount)body.append(progress);
+ addScreeningNote(body,job,why);
  return body;
+}
+function highlightWorkModel(element,query){
+ const text=element.textContent,folded=text.toLocaleLowerCase('de');
+ const at=folded.indexOf(query);
+ if(at<0)return;
+ const start=sourceOffset(text,folded,at),end=sourceOffset(text,folded,at+query.length);
+ element.replaceChildren(text.slice(0,start),el('mark',text.slice(start,end)),text.slice(end));
 }
 function jobChoice(job,q){
  const {research}=job;
@@ -1189,28 +1144,43 @@ function jobChoice(job,q){
  button.setAttribute('aria-current',String(selected===job.id));
  const isCard=collectionPresentation==='cards';
  const reading=catalogReading(job);
- const body=isCard?catalogCard(job,button,why,reading):catalogListBody(job,button,why,reading);
- button.addEventListener('click',()=>{
+ const inline=why?.key==='work_model'&&reading.model.length<=72&&
+  !/\b(?:kein\w*|nicht|ohne|no|not|never|without)\b/i.test(reading.model);
+ const context=inline?null:why;
+ const body=isCard?catalogCard(job,button,context,reading):catalogListBody(job,button,context,reading);
+ if(inline)highlightWorkModel(body.querySelector('.job-model-value'),q);
+ function openJob(showNote){
   if(busy||!button.isConnected||$('jobs-view').hidden||comparisonOpen)return;
   rememberCollectionScroll();
-  if(selected===job.id&&resumeMountedEditor(job.id))return;
-  if(!mayLeave())return;
-  detailOrigin=null;selected=job.id;dirty=false;
-  for(const other of $('job-list').querySelectorAll('.job'))other.setAttribute('aria-current',String(other===button));
-  renderDetail();revealDetail();updateSelectionNote(currentJobList().jobs);
- });
+  rememberListPlace(job.id);
+  if(selected!==job.id||!resumeMountedEditor(job.id)){
+   if(!mayLeave())return;
+   detailOrigin=null;selected=job.id;dirty=false;
+   for(const other of $('job-list').querySelectorAll('.job'))other.setAttribute('aria-current',String(other===button));
+   renderDetail();revealDetail();updateSelectionNote(currentJobList().jobs);
+  }
+  if(showNote)openDetailTask('notes',$('detail').querySelector('.recommendation-note'),{block:'center'});
+ }
+ button.addEventListener('click',()=>openJob(false));
+ if(job.recommendation){
+  const badge=el('button',undefined,'recommendation-badge');
+  badge.type='button';badge.title=t('Empfohlen')+' · '+t('Notizen öffnen');
+  badge.setAttribute('aria-label',badge.title+' · '+research.title);
+  badge.append(recommendationStar());
+  badge.addEventListener('click',()=>openJob(true));
+  body.querySelector('.job-organization').before(badge);
+ }
  const row=el(isCard?'article':'div',undefined,'job-choice'),footer=el('div',undefined,'job-choice-footer');
  const choice=el('label',undefined,'compare-choice'),check=el('input');
  check.type='checkbox';check.dataset.compareId=job.id;
- const jobName=[research.title,research.employer].filter(Boolean).join(' · ');
- uiAttr(check,'aria-label',L('{0} vergleichen','Compare {0}',jobName));
- choice.append(check,el('span',L('Vergleichen','Compare')));
+ check.setAttribute('aria-label',[research.title,research.employer].filter(Boolean).join(' · ')+t(' vergleichen'));
+ choice.append(check,el('span',t('Vergleichen')));
  check.addEventListener('change',()=>{
   if(busy){check.checked=comparisonIds.includes(job.id);return;}
   compareSelecting=true;
   if(check.checked&&comparisonIds.length<3)comparisonIds.push(job.id);
   else comparisonIds=comparisonIds.filter(id=>id!==job.id);
-  syncComparisonChoices($('job-list'));renderComparison();check.focus({preventScroll:true});
+  syncComparisonChoices($('job-list'));renderComparison();check.focus({preventScroll:true});rememberListPlace(job.id,{decision:true});
  });
  const interest=createInterestAction(job);
  footer.append(choice);row.append(body);
@@ -1220,32 +1190,141 @@ function jobChoice(job,q){
   const decisions=listCell('list-decisions');
   decisions.append(interest,footer);row.append(decisions);
  }
- if(uncertainSelections.has(job.id))showSelectionRecovery(interest);
+ if(unconfirmedPersonal.has(job.id))showSelectionRecovery(interest);
  return row;
 }
 function renderList(){
- const {jobs:filtered,hasFilters,q,facets}=currentJobList({includeFacets:true});
+ const {jobs:filtered,total,matches,hasFilters,q,facets}=currentJobList({includeFacets:true});
  renderFilterSummary(facets);
  comparisonIds=comparisonIds.filter(id=>state.jobs.some(job=>job.id===id));
- const total=state.jobs.length;
- const totalLabel=collectionJobCount(total);
- uiText($('count'),hasFilters?L('{0} von {1}','{0} of {1}',CockpitLocale.number(filtered.length),totalLabel):totalLabel);
+ $('count').textContent=CockpitCollection.reviewCount(filtered.length,matches,total,$('viewer-stars-filter').value)||
+  (hasFilters?filtered.length+t(' von '):'')+total+(total===1?t(' Stelle'):t(' Stellen'));
+ $('list-context').textContent=filtered.length+($('viewer-stars-filter').value==='undecided'?t(' zu sichten'):t(' Treffer'))+' ↑';
+ $('list-context').title=t('Zu Suche und Filtern');
  updateSelectionNote(filtered);
  const list=$('job-list'),fragment=document.createDocumentFragment(),chart=collectionPresentation==='distribution';
- if(chart)renderDistribution(filtered);
+ if(chart)renderDistribution(filtered,total);
  else{
   for(const job of filtered.slice(0,limit))fragment.append(jobChoice(job,q));
-  if(!filtered.length)fragment.append(collectionEmpty());
+  if(!filtered.length)fragment.append(collectionEmpty(total));
  }
  list.replaceChildren(fragment);
  syncComparisonChoices(list);renderComparison();
  const more=$('more'),nextCount=Math.min(jobsPerPage,filtered.length-limit);
  more.hidden=chart||nextCount<=0;
- if(!more.hidden)uiText(more,nextCount===1?L('Eine weitere Stelle anzeigen','Show one more job')
-  :L('Weitere {0} Stellen anzeigen','Show {0} more jobs',nextCount));
+ if(!more.hidden)more.textContent=nextCount===1?t('Eine weitere Stelle anzeigen'):t`Weitere ${nextCount} Stellen anzeigen`;
  renderSelectionConfirmation();
  return filtered;
 }
+// Capture an acted-on view, not each keystroke. Recalculate membership and counts
+// on return. A direct link still opens the requested scope without hidden filters.
+let comparisonAnchor=null,lastFocusedRow=null;
+$('job-list').addEventListener('focusin',event=>{
+ lastFocusedRow=event.target.closest('.job-choice');
+ if(lastFocusedRow)rememberListPlace();
+});
+// Quitting the whole browser need not fire pagehide. Record the settled
+// reading position even when the person only scrolls, without measuring
+// hundreds of rows on every scroll event.
+let listScrollTimer;
+window.addEventListener('scroll',()=>{
+ if($('jobs-view').hidden||collectionDetailOpen||comparisonOpen)return;
+ clearTimeout(listScrollTimer);
+ listScrollTimer=setTimeout(()=>rememberListPlace(),150);
+},{passive:true});
+function listPosition(preferred){
+ const rows=[...$('job-list').querySelectorAll('.job-choice')];
+ const visible=row=>{
+  const bounds=row.getBoundingClientRect();
+  return bounds.top>=42&&bounds.top<window.innerHeight-30;
+ };
+ const focused=lastFocusedRow?.isConnected?lastFocusedRow:null;
+ const requested=preferred&&rows.find(row=>row.querySelector('.job')?.dataset.jobId===preferred);
+ const row=requested||(focused&&visible(focused)?focused:rows.find(visible))||rows[0];
+ if(!row)return null;
+ const index=rows.indexOf(row);
+ return {id:row.querySelector('.job').dataset.jobId,index,top:row.getBoundingClientRect().top,
+  next:rows[index+1]?.querySelector('.job').dataset.jobId};
+}
+function rememberListPlace(preferred,{reload=false,decision=false}={}){
+ clearTimeout(listScrollTimer);
+ if(!state.active_database?.path||workspace?.changed||$('jobs-view').hidden||collectionDetailOpen||
+    collectionPresentation==='distribution'||reviewRoute&&!activeReviewList())return;
+ const position=comparisonOpen?comparisonAnchor:listPosition(preferred);
+ if(!position)return;
+ const filters=listFacets.map(({id})=>[id,$(id).value]).filter(([,value])=>value);
+ // A trip through page one to open a different job shouldn't replace the
+ // saved review. A reload in that tab can still restore the exact view.
+ const durable=Boolean(reviewRoute||filters.length||$('search').value.trim()||comparisonOpen||
+  position.index>=jobsPerPage||decision);
+ if(!durable&&(!reload||!compareSelecting&&limit<=jobsPerPage&&position.index<2))return;
+ CockpitCollection.save(storageScope(),{
+  ...position,filters,review:activeReviewList()?.label??null,mode:collectionPresentation,limit,
+  sort:$('sort').value,reverse:reverseListSort,query:$('search').value,
+  compare:comparisonIds,selecting:compareSelecting,opened:comparisonOpen&&comparisonIds.length>=2
+ },{reload,durable});
+}
+function savedListPlace(reload=false){
+ const place=CockpitCollection.read(storageScope(),{reload});
+ if(place?.sort==='rank')place.sort='id';
+ return CockpitCollection.valid(place,listFacets,sortLabels,reviewList)?place:null;
+}
+function focusListPlace(place,filtered){
+ const index=CockpitCollection.locate(place,filtered);
+ const target=$('job-list').children[index]?.querySelector('.job');
+ if(!target){focusFinderTarget($('search'));return;}
+ const top=Math.max(42,Math.min(place.top,window.innerHeight-80));
+ restoreDocumentScroll(window.scrollY+target.closest('.job-choice').getBoundingClientRect().top-top);
+ target.focus({preventScroll:true});
+}
+async function resumeList(place){
+ if(!place||busy||!await switchView('jobs',{enterList:true}))return;
+ clearListFilters();
+ reviewRoute=place.review===null?'':reviewListHash;
+ $('search').value=place.query;
+ for(const [id,value] of place.filters)setListFacetValue(id,value);
+ $('sort').value=place.sort;reverseListSort=place.reverse;syncSortDirection();
+ collectionPresentation=lastResultsPresentation=place.mode;
+ comparisonIds=[...new Set(place.compare)].filter(id=>state.jobs.some(job=>job.id===id));
+ compareSelecting=!!comparisonIds.length||place.selecting===true;
+ const {jobs}=currentJobList();
+ const index=CockpitCollection.locate(place,jobs);
+ limit=Math.max(jobsPerPage,Math.min(Math.max(place.limit,index+1),Math.ceil(jobs.length/jobsPerPage)*jobsPerPage));
+ syncCollectionAddress();renderList();focusListPlace(place,jobs);
+ if(place.opened===true&&comparisonIds.length>=2)toggleComparison(place.id);
+}
+function renderListResume(){
+ const host=$('today-resume'),place=savedListPlace();
+ if(!place)return;
+ const row=el('div',undefined,'resume-collection'),summary=el('div');
+ const context=place.filters.map(([id,value])=>{
+  const facet=listFacets.find(f=>f.id===id);
+  const label=listFacetLabel(facet,value);
+  return id==='deadline-filter'||id==='followup-filter'?facet.label+' · '+label:label;
+ });
+ const subject=[place.review||t('Stellen'),place.query?t`„${place.query}“`:'',...context].filter(Boolean).join(' · ');
+ summary.append(el('strong',subject));
+ const {jobs,total,matches}=currentJobList({place});
+ const remaining=jobs.filter(job=>selectionOf(job)==='undecided').length;
+ const selection=place.filters.find(([id])=>id==='viewer-stars-filter')?.[1];
+ summary.append(el('span',CockpitCollection.progress(jobs.length,total,remaining,selection,matches)));
+ const forget=dashboardButton('×',()=>{
+  if(busy)return;
+  CockpitCollection.forget(storageScope());row.remove();focusFinderTarget($('today-title'));
+ },'forget-place');
+ forget.title=t('Listenposition und Filter aus diesem Browser entfernen');
+ forget.setAttribute('aria-label',forget.title);
+ const resume=dashboardButton(place.opened?t('Vergleich fortsetzen'):t('Sichtung fortsetzen'),()=>resumeList(place),'resume-place');
+ row.append(summary,resume,forget);host.append(row);
+}
+window.addEventListener('pagehide',event=>{if(!event.persisted)rememberListPlace(null,{reload:true});});
+$('list-context').addEventListener('click',()=>{if(!busy){restoreDocumentScroll(0);$('search').focus({preventScroll:true});}});
+$('column-compare').addEventListener('click',()=>{
+ if(busy)return;
+ const anchor=listPosition();
+ $('compare-mode').click();
+ if(anchor)focusListPlace(anchor,currentJobList().jobs);
+});
 $('compare-mode').addEventListener('click',()=>{
  if(busy)return;
  compareSelecting=!compareSelecting;
@@ -1281,19 +1360,34 @@ function syncComparisonChoices(list){
   const action=footer.querySelector('[data-comparison-launch]');
   if(!check.checked||comparisonIds.length<2){action?.remove();continue;}
   if(action)continue;
-  const label=L('Vergleich öffnen','Open comparison'),open=el('button',label,'compare-inline');open.type='button';
-  open.dataset.comparisonLaunch=id;open.setAttribute('aria-controls','comparison-content');uiAttr(open,'aria-label',label);
+  const open=el('button',t('Vergleich öffnen'),'compare-inline');open.type='button';
+  open.dataset.comparisonLaunch=id;open.setAttribute('aria-controls','comparison-content');open.setAttribute('aria-label',t('Vergleich öffnen'));
   open.addEventListener('click',()=>toggleComparison(id));footer.append(open);
  }
 }
+function comparisonHeading(){
+ // Reflow clips the table heading but leaves the selection summary on screen.
+ const title=$('comparison-title');
+ return getComputedStyle(title).position==='absolute'?$('comparison-selection-title'):title;
+}
 function toggleComparison(launcher=null){
  if(busy||(!comparisonOpen&&comparisonIds.length<2))return;
- if(!comparisonOpen)comparisonLauncher=launcher;
+ if(!comparisonOpen){
+  comparisonLauncher=launcher;comparisonAnchor=listPosition(launcher);
+ }
  comparisonOpen=!comparisonOpen;renderComparison();
  const global=$('comparison-toggle');
  const local=!comparisonOpen&&comparisonLauncher&&[...$('job-list').querySelectorAll('[data-comparison-launch]')].find(button=>button.dataset.comparisonLaunch===comparisonLauncher);
- const target=comparisonOpen?$('comparison-title'):local||(global.disabled?$('comparison-selection-title'):global);
- if(!comparisonOpen)comparisonLauncher=null;
+ const target=comparisonOpen?comparisonHeading():local||(global.disabled?$('comparison-selection-title'):global);
+ if(!comparisonOpen){
+  comparisonLauncher=null;lastComparisonDecision=null;
+  if(comparisonAnchor&&!local&&comparisonAnchor.index>0){
+   focusListPlace(comparisonAnchor,currentJobList().jobs);comparisonAnchor=null;
+   rememberListPlace(null,{decision:true});return;
+  }
+  comparisonAnchor=null;
+ }
+ rememberListPlace(null,{decision:true});
  target.focus({preventScroll:true});
  if(!comparisonOpen)revealInView(target);
 }
@@ -1307,6 +1401,7 @@ function fitComparisonHeader(scroll,table){
  function update(){
   if(!section.clientHeight)return;
   scrollHint.hidden=scroll.scrollWidth<=scroll.clientWidth;
+  scroll.setAttribute('aria-label',scrollHint.hidden?t('Vergleichstabelle'):t('Vergleichstabelle, seitlich scrollbar'));
   const beforeTable=scroll.getBoundingClientRect().top-section.getBoundingClientRect().top+section.scrollTop;
   const roomForData=section.clientHeight-beforeTable-table.tHead.offsetHeight-table.caption.offsetHeight;
   // Allow a little extra space on the way back to avoid a scrollbar switching modes repeatedly.
@@ -1319,7 +1414,7 @@ function fitComparisonHeader(scroll,table){
   for(const node of [section,table.tHead,$('comparison-selection'),reading])comparisonSizeObserver.observe(node);
  }
 }
-// A session-only comparison, never a personal decision or a database write.
+// Comparison membership lives in the browser. Sighting buttons write separately.
 function renderComparison(){
  const view=$('jobs-view');
  comparisonSizeObserver?.disconnect();
@@ -1330,18 +1425,22 @@ function renderComparison(){
  syncCollectionLayout();
  if(comparisonOpen&&!wasOpen)$('comparison').scrollTop=0;
  const jobs=comparisonIds.map(id=>state.jobs.find(job=>job.id===id)),selection=$('comparison-selection'),content=$('comparison-content');
- const selectionTitle=el('strong',L('Stellen vergleichen · {0}/3','Compare jobs · {0}/3',jobs.length));
- selectionTitle.id='comparison-selection-title';selectionTitle.tabIndex=-1;selection.replaceChildren(selectionTitle);
- if(!comparisonOpen&&jobs.length<2)selection.append(el('span',jobs.length?L('Noch eine Stelle auswählen.','Select one more job.')
-  :L('Wähle zwei oder drei Stellen in der Liste.','Select two or three jobs from the list.'),'muted'));
+ const selectionTitle=el('strong',t`Stellen vergleichen · ${jobs.length}/3`);selectionTitle.id='comparison-selection-title';selectionTitle.tabIndex=-1;selection.replaceChildren(selectionTitle);
+ if(!comparisonOpen&&jobs.length<2)selection.append(el('span',jobs.length?t('Noch eine Stelle auswählen.'):t('Wähle zwei oder drei Stellen in der Liste.'),'muted'));
  for(const job of jobs){
   const name=[job.research.title,job.research.employer].filter(Boolean).join(' · ');
   const remove=el('button',name+' ×','comparison-chip');remove.type='button';remove.dataset.removeComparison=job.id;
-  uiAttr(remove,'aria-label',L('{0} aus Vergleich entfernen','Remove {0} from comparison',name));
-  remove.addEventListener('click',()=>{if(busy)return;comparisonIds=comparisonIds.filter(id=>id!==job.id);renderList();const target=$('comparison-toggle').disabled?$('comparison-selection-title'):$('comparison-toggle');target.focus({preventScroll:true});});selection.append(remove);
+  remove.setAttribute('aria-label',name+t(' aus Vergleich entfernen'));
+  remove.addEventListener('click',()=>{
+   if(busy)return;
+   comparisonIds=comparisonIds.filter(id=>id!==job.id);
+   renderList();rememberListPlace(null,{decision:true});
+   const target=$('comparison-toggle').disabled?$('comparison-selection-title'):$('comparison-toggle');
+   target.focus({preventScroll:true});
+  });
+  selection.append(remove);
  }
- const toggle=el('button',comparisonOpen?L('Vergleich schließen','Close comparison'):L('Vergleich öffnen','Open comparison'));
- toggle.id='comparison-toggle';toggle.type='button';toggle.disabled=jobs.length<2&&!comparisonOpen;toggle.setAttribute('aria-expanded',String(comparisonOpen));toggle.setAttribute('aria-controls','comparison-content');
+ const toggle=el('button',comparisonOpen?t('Vergleich schließen'):t('Vergleich öffnen'));toggle.id='comparison-toggle';toggle.type='button';toggle.disabled=jobs.length<2&&!comparisonOpen;toggle.setAttribute('aria-expanded',String(comparisonOpen));toggle.setAttribute('aria-controls','comparison-content');
  toggle.addEventListener('click',()=>toggleComparison());selection.append(toggle);
  const wasHelpOpen=content.querySelector('.comparison-help')?.open||false;
  content.hidden=!comparisonOpen;content.replaceChildren();
@@ -1349,36 +1448,48 @@ function renderComparison(){
   if(wasOpen&&!collectionDetailOpen)restoreDocumentScroll(collectionScrollTop);
   return;
  }
- const title=el('h2',L('Stellen nebeneinander','Jobs side by side'));title.id='comparison-title';title.tabIndex=-1;
+ const title=el('h2',t('Stellen nebeneinander'));title.id='comparison-title';title.tabIndex=-1;
  content.append(title);
  if(jobs.length<2){
-  const choose=el('button',L('Weitere Stellen auswählen','Select more jobs'));choose.id='comparison-choose';choose.type='button';
+  const choose=el('button',t('Weitere Stellen auswählen'));choose.id='comparison-choose';choose.type='button';
   choose.addEventListener('click',()=>{if(busy)return;comparisonOpen=false;renderComparison();$('search').focus({preventScroll:true});revealInView($('search'));});
-  content.append(el('p',L('Wähle eine weitere Stelle in der Liste. Deine übrige Auswahl bleibt erhalten.',
-   'Select another job from the list. Your other selections are kept.')),choose);return;
+  content.append(el('p',t('Wähle eine weitere Stelle in der Liste. Deine übrige Auswahl bleibt erhalten.')),choose);return;
  }
  const reading=el('div',undefined,'comparison-reading'),help=el('details',undefined,'comparison-help view-help');
- const scrollHint=el('span',L('Seitlich scrollen ↔','Scroll sideways ↔'),'muted');scrollHint.hidden=true;help.open=wasHelpOpen;
- help.append(el('summary',L('Vergleich lesen','How to read the comparison')),el('p',L(
-  'Die Tabelle zeigt gespeicherte Angaben mit markierten Unterschieden. Fehlende Angaben bleiben unbekannt. Quellen und Prüftage stehen unter „Quellenstand & Grenzen“. Die Auswahl bleibt über die Stellenfilter hinweg erhalten.',
-  'The table highlights differences in the saved details. Missing values are unknown. Sources and check dates appear under “Sources & limitations”. Your selection stays in place when you change filters.'
- ),'muted'));
+ const scrollHint=el('span',t('Seitlich scrollen ↔'),'muted');scrollHint.hidden=true;help.open=wasHelpOpen;
+ help.append(el('summary',t('Vergleich lesen')),el('p',t('Die Tabelle zeigt gespeicherte Angaben mit markierten Unterschieden. Fehlende Angaben bleiben unbekannt. Quellen und Prüftage stehen unter „Quellenstand & Grenzen“. Die Auswahl bleibt über die Stellenfilter hinweg erhalten.'),'muted'));
  reading.append(help,scrollHint);content.append(reading);
- const filterbar=el('div',undefined,'comparison-filters');
- const hideEmpty=el('button',L('Gemeinsam leere Kriterien ausblenden','Hide criteria empty for all jobs'));
- const count=el('span','','muted');
+ const filterbar=el('div',undefined,'comparison-filters'),hideEmpty=el('button',t('Gemeinsam leere Kriterien ausblenden')),count=el('span','','muted');
  hideEmpty.id='comparison-hide-empty';hideEmpty.type='button';hideEmpty.setAttribute('aria-pressed',String(comparisonHideEmpty));hideEmpty.setAttribute('aria-controls','comparison-table');hideEmpty.setAttribute('aria-describedby','comparison-criteria-count');
  count.id='comparison-criteria-count';count.setAttribute('role','status');
  hideEmpty.addEventListener('click',()=>{if(busy)return;const scrollLeft=content.querySelector('.comparison-scroll')?.scrollLeft||0,scrollTop=content.querySelector('.comparison-scroll')?.scrollTop||0;comparisonHideEmpty=!comparisonHideEmpty;renderComparison();const scroll=content.querySelector('.comparison-scroll');if(scroll){scroll.scrollLeft=scrollLeft;scroll.scrollTop=scrollTop;}$('comparison-hide-empty').focus({preventScroll:true});});
  filterbar.append(hideEmpty,count);content.append(filterbar);
- const scroll=el('div',undefined,'comparison-scroll');scroll.tabIndex=0;scroll.setAttribute('role','region');
- uiAttr(scroll,'aria-label',L('Vergleichstabelle, seitlich scrollbar','Comparison table, scrollable horizontally'));
- const table=el('table',undefined,'comparison-table'),head=el('thead'),heading=el('tr');table.id='comparison-table';
- const criteria=comparisonHideEmpty?L('gemeinsam leere Kriterien ausgeblendet','criteria empty for all jobs hidden')
-  :L('alle Kriterien','all criteria');
- table.append(el('caption',L('Gespeicherter Stand · {0}','Saved information · {0}',criteria)));
- const criterion=el('th',L('Kriterium','Criterion'));criterion.scope='col';heading.append(criterion);
- for(const job of jobs){const cell=el('th');cell.scope='col';cell.id='comparison-col-'+jobs.indexOf(job);cell.dataset.comparisonJobId=job.id;cell.append(el('span',job.research.employer,'org'),el('strong',job.research.title));const open=el('button',L('Öffnen & bewerten','Open & review'));open.type='button';open.addEventListener('click',()=>{if(busy||!mayLeave())return;dirty=false;detailOrigin={jobId:job.id,view:'comparison'};selected=job.id;comparisonOpen=false;collectionDetailOpen=true;renderList();renderDetail();revealDetail();});cell.append(open);heading.append(cell);}head.append(heading);table.append(head);
+ const scroll=el('div',undefined,'comparison-scroll');scroll.tabIndex=0;scroll.setAttribute('role','region');scroll.setAttribute('aria-label',t('Vergleichstabelle'));
+ const table=el('table',undefined,'comparison-table'),head=el('thead'),heading=el('tr');table.id='comparison-table';table.append(el('caption',t`Gespeicherter Stand · ${comparisonHideEmpty?t('gemeinsam leere Kriterien ausgeblendet'):t('alle Kriterien')}`));const criterion=el('th',t('Kriterium'));criterion.scope='col';heading.append(criterion);
+ // On a phone each criterion sits above its values. Repeat just enough of
+ // the heading to identify a role even when two share the same employer.
+ const shortNames=jobs.map(({research:{employer,title},id})=>{
+  const same=jobs.filter(job=>job.research.employer===employer);
+  if(employer&&same.length===1)return employer;
+  if(title&&jobs.filter(job=>job.research.title===title).length===1)return title;
+  return [employer,id].filter(Boolean).join(' · ');
+ });
+ for(const [index,job] of jobs.entries()){
+  const cell=el('th');cell.scope='col';cell.id='comparison-col-'+index;cell.dataset.comparisonJobId=job.id;
+  cell.append(el('span',job.research.employer,'org'),el('strong',job.research.title));
+  if(jobs.some(other=>other.id!==job.id&&other.research.employer===job.research.employer&&other.research.title===job.research.title))
+   cell.append(el('small',job.id));
+  const open=dashboardButton(t('Öffnen & bewerten'),()=>{
+   if(busy||!mayLeave())return;
+   dirty=false;detailOrigin={jobId:job.id,view:'comparison'};selected=job.id;
+   comparisonOpen=false;collectionDetailOpen=true;renderList();renderDetail();revealDetail();
+  });
+  const actions=el('div',undefined,'comparison-decisions');
+  actions.append(open);
+  if(job.selection&&knownVersion(job.personal_version))actions.append(createInterestAction(job,true));
+  cell.append(actions);heading.append(cell);
+ }
+ head.append(heading);table.append(head);
  let visible=0,total=0,emptyCriteria=0,groupIndex=0;
  function group(label,fields,source){
   const candidates=fields.map(key=>{const values=jobs.map(job=>typeof job[source]?.[key]==='string'?job[source][key]:'');return {key,values,different:new Set(values.map(value=>value.trim())).size>1,allEmpty:values.every(value=>!value.trim())};});
@@ -1387,181 +1498,331 @@ function renderComparison(){
   cell.colSpan=jobs.length+1;cell.scope='rowgroup';cell.id=groupId;row.append(cell);body.append(row);
   for(const {key,values,different} of shown){
    visible++;const r=el('tr',undefined,different?'comparison-different':'');r.dataset.comparisonField=key;r.dataset.comparisonSource=source;
-   const labelCell=el('th',(source==='personal'?personalLabels:labels)[key]),rowId='comparison-row-'+source+'-'+key;labelCell.scope='row';labelCell.id=rowId;
-   if(different)labelCell.append(el('small',L('Unterschiedliche Angaben','Different values')));r.append(labelCell);
+   const caption=key==='applied_on'?t('Bewerbungsdatum'):(source==='personal'?personalLabels:labels)[key];
+   const labelCell=el('th',caption),rowId='comparison-row-'+source+'-'+key;labelCell.scope='row';labelCell.id=rowId;
+   if(different)labelCell.append(el('small',t('Unterschiedliche Angaben')));r.append(labelCell);
    for(const [index,value] of values.entries()){
     const cell=el('td');cell.setAttribute('headers',`${groupId} ${rowId} comparison-col-${index}`);
-    if(!value.trim())cell.append(el('span',L('Nicht dokumentiert','No information recorded'),'muted'));
-    else if(key==='url'||key.endsWith('_url'))cell.append(safeLink(value,L('Quelle öffnen ↗','Open source ↗')),el('small',value));
-    else if(value.length>360||value.split(/\r?\n/).length>5){const preview=Array.from(value.replace(/\s+/g,' ').trim()),full=el('details');full.append(el('summary',L('Vollständige Angabe','Full entry')),el('p',value));cell.append(el('p',preview.slice(0,180).join('')+' …'),full);}
-    else uiText(cell,['checked_on','deadline_on','deadline_checked_on','followup_on'].includes(key)?catalogDate(value):value);
+    cell.dataset.jobLabel=shortNames[index];
+    if(!value.trim())cell.append(el('span',t('Nicht dokumentiert'),'muted'));
+    else if(key==='applied_on'&&CockpitPlanning.recordedApplication(jobs[index],collectionCalendarDay())){
+     cell.textContent=applicationText(jobs[index].personal);cell.title=value;
+    }
+    else if(key==='url'||key.endsWith('_url'))cell.append(safeLink(value,t('Quelle öffnen ↗')),el('small',value));
+    else if(value.length>360||value.split(/\r?\n/).length>5){const preview=Array.from(value.replace(/\s+/g,' ').trim()),full=el('details');full.append(el('summary',t('Vollständige Angabe')),el('p',value));cell.append(el('p',preview.slice(0,180).join('')+' …'),full);}
+    else cell.textContent=value;
     r.append(cell);
    }
    body.append(r);
   }
   table.append(body);
  }
- group(L('Stelle & Bedingungen','Job & terms'),['location','employment','hours','work_model','salary','requirements','fit'],'research');
- group(L('Quellenstand & Grenzen','Sources & limitations'),['availability','checked_on','url','evidence','deadline_on','deadline_source_url','deadline_checked_on','deadline_note'],'research');
- group(L('Mein gespeicherter Arbeitsstand','My saved work'),['priority','application_status','next_step','followup_on'],'personal');
- uiText(count,L('{0} von {1} Kriterien sichtbar · {2} gemeinsam ohne Angaben',
-  '{0} of {1} criteria visible · {2} empty for all jobs',visible,total,emptyCriteria));
- if(!visible){
-  const empty=el('p',L('In diesen Kriterien sind keine Angaben dokumentiert. Fehlende Angaben bleiben unbekannt; daraus folgt keine Gleichwertigkeit der Stellen.',
-   'These criteria have no saved information. The available details are insufficient to judge whether the jobs are equivalent.'),'muted');
-  empty.id='comparison-no-records';content.append(empty);
+ group(t('Stelle & Bedingungen'),['location','work_model','employment','hours','salary','requirements','fit'],'research');
+ group(t('Quellenstand & Grenzen'),['availability','checked_on','url','evidence',...deadlineFields],'research');
+ group(t('Mein gespeicherter Arbeitsstand'),['priority','application_status','applied_on','next_step','followup_on'],'personal');
+ count.textContent=t`${visible} von ${total} Kriterien sichtbar · ${emptyCriteria} gemeinsam ohne Angaben`;
+ if(!visible){const empty=el('p',t('In diesen Kriterien sind keine Angaben dokumentiert. Fehlende Angaben bleiben unbekannt; daraus folgt keine Gleichwertigkeit der Stellen.'),'muted');empty.id='comparison-no-records';content.append(empty);}
+ // Preserve table semantics in browsers that drop them on a grid display.
+ table.setAttribute('role','table');
+ for(const section of table.querySelectorAll('thead,tbody'))section.setAttribute('role','rowgroup');
+ for(const row of table.rows){
+  row.setAttribute('role','row');
+  for(const cell of row.cells)
+   cell.setAttribute('role',cell.tagName==='TD'?'cell':cell.scope==='col'?'columnheader':'rowheader');
  }
  scroll.append(table);content.append(scroll);fitComparisonHeader(scroll,table);
 }
 
-function acceptedSourceHistory(job){
- const accepted=state.proposals.filter(p=>p.job_id===job.id&&p.state==='accepted').sort((a,b)=>b.id-a.id);
- if(!accepted.length)return null;
- const history=el('details',undefined,'accepted-source-history');
- const caption=accepted.length===1
-  ?L('Quellen früherer Übernahmen · {0} Vorschlag','Sources from earlier approvals · {0} proposal',accepted.length)
-  :L('Quellen früherer Übernahmen · {0} Vorschläge','Sources from earlier approvals · {0} proposals',accepted.length);
- history.append(el('summary',caption),el('p',L(
-  'Historische Belege zu den jeweils genannten Änderungen. Keine Bestätigung, dass alle aktuellen Felder damit belegt oder heute noch gültig sind. Quellen wurden nicht automatisch verifiziert.',
-  'Historical evidence for the listed changes. Check current fields separately for supporting evidence and continued validity. These sources are shown as originally submitted.'
- ),'muted'));
- for(const proposal of accepted){
-  const item=el('section',undefined,'research-item');
-  const approved=proposal.resolved_at
-   ?L('Übernommen: {0}','Approved: {0}',proposal.resolved_at)
-   :L('Zeitpunkt der Übernahme nicht dokumentiert.','Approval time not recorded.');
-  const fields=CockpitLocale.join(Object.keys(proposal.patch).map(key=>labels[key]||key),', ');
-  item.append(
-   el('h3',L('Vorschlag {0} · Basisversion {1}','Proposal {0} · Base version {1}',proposal.id,proposal.base_version)),
-   el('p',approved,'muted'),el('p',L('Betroffene Felder: {0}','Affected fields: {0}',fields)),el('p',proposal.rationale)
-  );
-  const sources=el('ul');
-  for(const source of proposal.sources){
-   const li=el('li');
-   li.append(safeLink(source.url,source.url),el('p',L('Geprüft laut Vorschlag: {0} · {1}','Checked according to proposal: {0} · {1}',source.checked_at,source.note)));
-   sources.append(li);
-  }
-  item.append(sources);history.append(item);
+let researchViews;
+function copyWithDates(snapshot,incomplete){
+ // Browsers expose an empty value for unfinished date segments. That does
+ // not mean the person chose to clear the date.
+ if(incomplete.length){
+  for(const key of incomplete)delete snapshot.fields[key];
+  snapshot.incomplete_calendar_fields=incomplete;
  }
- return history;
+ return snapshot;
 }
 function editorCopyButton(kind,snapshot){
- const button=el('button',L('Eingabekopie herunterladen','Download a copy of your entries'));button.type='button';button.className='editor-copy';
- uiAttr(button,'title',L('Unverschlüsselte JSON-Datei der aktuellen Eingaben, auch ungespeichert. Downloadziel prüfen. Kein Datenbank-Backup oder automatischer Import.','Downloads current entries, including unsaved ones, as an unencrypted JSON file. Check the download location. Use a database backup for full recovery.'));
+ const button=el('button',t('Eingabekopie herunterladen'));button.type='button';button.className='editor-copy';
+ button.title=t('Unverschlüsselte JSON-Datei der aktuellen Eingaben, auch ungespeichert. Downloadziel prüfen. Kein Datenbank-Backup oder automatischer Import.');
  button.addEventListener('click',()=>{
-  if(busy)return;let url=null,anchor=null;
+  if(busy)return;
   try{
-   const {notice=L(
-    'Private Kopie aktueller Formulareingaben. Nicht als gespeichert bestätigt. Kein vollständiges Backup, keine importierbare Vorschlagsdatei. Bei Bedarf Texte manuell zurückkopieren.',
-    'Private copy of current form entries. Saving is unconfirmed. Copy text out of this file manually to recover it. Use a database backup for full recovery.'
-   ),...fields}=snapshot();
-   const document={kind:'local_editor_copy',schema_version:1,editor:kind,copied_at:new Date().toISOString(),notice:String(notice),...fields};
+   const document={kind:'local_editor_copy',schema_version:1,editor:kind,copied_at:new Date().toISOString(),
+    notice:t('Private Kopie aktueller Formulareingaben. Nicht als gespeichert bestätigt. Kein vollständiges Backup, keine importierbare Vorschlagsdatei. Bei Bedarf Texte manuell zurückkopieren.'),...snapshot()};
    const blob=new Blob([JSON.stringify(document,null,2)+'\n'],{type:'application/json;charset=utf-8'});
-   url=URL.createObjectURL(blob);anchor=el('a');anchor.href=url;anchor.download=`cockpit-eingabekopie-${kind}-${Date.now()}.json`;
-   window.document.body.append(anchor);anchor.click();
-   message(L('Download der unverschlüsselten Eingabekopie angefordert. Datei und privates Downloadziel prüfen, bevor du Eingaben verwirfst. Kein Speichern im Bestand, kein vollständiges Backup.','Download requested for the unencrypted copy. Check the file and its private download location before discarding your entries. Save any changes to apply them to the database. Use a database backup for full recovery.'));
-  }catch(error){message(L('Eingabekopie konnte nicht angefordert werden. Eingaben bleiben erhalten: {0}','Could not request the download. Your entries are still available. {0}',localizedError(error)));}
-  finally{if(anchor)anchor.remove();if(url)setTimeout(()=>URL.revokeObjectURL(url),1000);}
+   downloadBlob(blob,`cockpit-eingabekopie-${kind}-${Date.now()}.json`);
+   message(t('Download der unverschlüsselten Eingabekopie angefordert. Datei und privates Downloadziel prüfen, bevor du Eingaben verwirfst. Kein Speichern im Bestand, kein vollständiges Backup.'));
+  }catch(error){message(t('Eingabekopie konnte nicht angefordert werden. Eingaben bleiben erhalten: ')+error.message);}
  });
  return button;
 }
+const deadlineFields=window.CockpitResearch?.deadlineFields??[];
 const correctionGroups = [
- [L('Stelle & Bedingungen','Job & conditions'),['employer','title','url','location','employment','hours','work_model','salary','availability']],
- [L('Anforderungen & Einordnung','Requirements & context'),['requirements','fit','region','company_context']],
- [L('Weitere Quellenlinks','Additional source links'),['match_url','metadata_url','sources_url']],
- [L('Bewerbungsfrist laut Quelle','Application deadline according to source'),['deadline_on','deadline_source_url','deadline_checked_on','deadline_note']]
+ [t('Stelle & Bedingungen'),['employer','title','url','location','employment','hours','work_model','salary','availability']],
+ [t('Anforderungen & Einordnung'),['requirements','fit','region','company_context']],
+ [t('Weitere Quellenlinks'),['match_url','metadata_url','sources_url']],
+ [t('Bewerbungsfrist laut Quelle'),deadlineFields]
 ];
-const correctionFields=correctionGroups.flatMap(([,keys])=>keys),deadlineFields=correctionGroups[3][1];
-function renderCorrection(job){
- const area=$('detail'),form=el('form',undefined,'personal'),grid=el('div',undefined,'form-grid');
- form.id='correction-form';form.dataset.editorJob=job.id;let confirmed=[],uncertain=false,completed=false,confirmedCopy=null;
- const confirmedReloadFailure=L('Korrektur bestätigt. Die Anzeige konnte nicht aktualisiert werden. Diese Eingaben sind schreibgeschützt. Bitte Stand neu laden.','Correction confirmed. The display could not be updated. These entries are read-only. Reload the saved data.');
+const correctionFields=correctionGroups.flatMap(([,keys])=>keys);
+function renderCorrection(job,recovered=null,capture=null){
+ const fromSources=!capture&&detailTaskJobId===job.id&&activeDetailTask==='sources';
+ const area=capture?.dialog||$('detail'),form=el('form',undefined,'personal'),grid=el('div',undefined,'form-grid');
+ form.id='correction-form';form.dataset.editorJob=job.id;let confirmed=[],pending=null,completed=false,confirmedCopy=null;
+ const confirmedReloadFailure=t('Korrektur bestätigt. Die Anzeige konnte nicht aktualisiert werden. Diese Eingaben sind schreibgeschützt. Bitte Stand neu laden.');
  const content=el('div',undefined,'job-detail-content research-correction'),heading=el('header',undefined,'job-detail-header');
- heading.append(el('p',job.research.employer+' · '+job.research.title,'company'),el('h2',L('Stellendaten bearbeiten','Edit job details')),el('p',L('Rechercheversion {0}','Research version {0}',job.research_version),'muted'),
-  el('p',L('Der allgemeine Prüftag wird erst durch eine eigene Quellenprüfung neu gesetzt. Frühere Belege bleiben in der Historie.','Record your own source review to update the overall review date. Earlier evidence stays in the history.'),'muted'));
+ heading.append(el('p',job.research.employer+' · '+job.research.title,'company'),el('h2',t('Stellendaten bearbeiten')),el('p',t('Rechercheversion ')+job.research_version,'muted'),
+  el('p',t('Bei Änderungen bleibt der Prüftag nur mit einer Prüfung des Anzeigenlinks aktuell. Frühere Belege bleiben erhalten.'),'muted'));
  content.append(heading);area.replaceChildren(content);
  const initialValues=new Map();
  for(const [title,keys] of correctionGroups){
   const section=el('details',undefined,'research-editor-section');section.open=keys.includes('employer');section.append(el('summary',title));
   const fields=el('div',undefined,'form-grid');
-  if(keys.includes('deadline_on'))section.append(el('p',L('Für eine Frist bitte Datum, Quelle, Prüftag und Beleg eintragen. Zum Entfernen alle vier Angaben leeren.','Enter a date, source, review date, and evidence for a deadline. Clear all four fields to remove it.'),'muted'));
+  if(keys.includes('deadline_on'))section.append(el('p',t('Für eine Frist bitte Datum, Quelle, Prüftag und Beleg eintragen. Zum Entfernen alle vier Angaben leeren.'),'muted'));
   for(const key of keys){
-   const raw=job.research[key]||'';
-   const multiline=['requirements','fit','company_context','deadline_note'].includes(key)||/[\r\n]/.test(raw);
+   const raw=job.research[key]||'',value=recovered?.patch[key]??raw;
+   const multiline=['requirements','fit','company_context','deadline_note'].includes(key)||/[\r\n]/.test(raw+value)||
+    (!key.endsWith('_on')&&Math.max(raw.length,value.length)>48);
    const label=el('label',labels[key],multiline||key.endsWith('url')?'full':''),input=el(multiline?'textarea':'input');
-   input.name=key;input.maxLength=50000;input.required=key==='employer'||key==='title';
-   if(key.endsWith('_on')&&(!raw||CockpitPlanning.isoDate(raw)===raw))input.type='date';
-   input.value=raw;initialValues.set(key,input.value);label.append(input);fields.append(label);
+   input.name=key;input.required=key==='employer'||key==='title';
+   if(key.endsWith('_on')&&[raw,value].every(text=>!text||CockpitPlanning.isoDate(text)===text))input.type='date';
+   input.value=raw;initialValues.set(key,input.value);
+   if(value!==raw){input.value=value;section.open=true;label.classList.add('pending-correction');}
+   if(input.type!=='date')CockpitPersonal.limitText(input);
+   label.append(input);fields.append(label);
   }
   section.append(fields);grid.append(section);
  }
- const reviewSection=el('section',undefined,'research-review full'),reviewLabel=el('label',undefined,'favorite-choice'),reviewToggle=el('input');reviewToggle.type='checkbox';reviewToggle.name='record_review';reviewLabel.append(reviewToggle,el('span',L('Eigene Quellenprüfung dokumentieren','Record your own source review')));reviewSection.append(reviewLabel);
- const reviewFields=el('div',undefined,'form-grid');reviewFields.hidden=true;
- for(const [key,title,value] of [['review_source_url',L('Geprüfte Quelle','Source reviewed'),job.research.url||''],['review_checked_on',L('Prüftag','Review date'),'']]){const label=el('label',title,'full'),input=el('input');input.name=key;input.type=key==='review_checked_on'?'date':'text';input.value=value;input.maxLength=50000;label.append(input);reviewFields.append(label);}
- const reviewSource=reviewFields.querySelector('[name=review_source_url]');let reviewSourceEdited=false;reviewSource.addEventListener('input',()=>{reviewSourceEdited=true;});
- reviewToggle.addEventListener('change',()=>{if(reviewToggle.checked&&!reviewSourceEdited)reviewSource.value=form.elements.url.value;reviewFields.hidden=!reviewToggle.checked;for(const input of reviewFields.querySelectorAll('input'))input.required=reviewToggle.checked;});reviewSection.append(reviewFields);grid.append(reviewSection);
- const reasonLabel=el('label',L('Begründung / Prüfumfang, Beleg und Grenzen','Reason / scope, evidence, and limitations'),'full'),reason=el('textarea');reason.name='reason';reason.required=true;reason.maxLength=2000;reasonLabel.append(reason);grid.append(reasonLabel);
+ const {section:reviewSection,fields:reviewFields,toggle:reviewToggle}=researchViews.sourceReview(
+  grid.querySelector('[name=url]'),recovered,CockpitPersonal.limitText,fromSources);
+ grid.append(reviewSection);
+ const checkReminder=el('p',undefined,'earlier-check full');
+ checkReminder.setAttribute('aria-live','polite');
+ grid.append(checkReminder);
+ function compareCheckDates(){
+  const field=name=>grid.querySelector('[name="'+name+'"]').value;
+  const reviewDay=reviewToggle.checked?field('review_checked_on'):'';
+  const posting=field('review_source_url')===field('url').trim();
+  const warnings=CockpitResearch.earlierChecks(job.research,{
+   checked_on:posting?reviewDay:'',deadline_checked_on:field('deadline_checked_on')
+  },reviewDay?[{checked_at:reviewDay}]:[]);
+  checkReminder.hidden=!warnings.length;
+  checkReminder.textContent=warnings.join(' ');
+ }
+ grid.addEventListener('input',event=>{
+  if(['review_checked_on','review_source_url','record_review','url','deadline_checked_on'].includes(event.target.name))compareCheckDates();
+ });
+ compareCheckDates();
+ const reasonLabel=el('label',t('Begründung / Prüfumfang, Beleg und Grenzen'),'full'),reason=el('textarea');reason.name='reason';reason.required=true;CockpitPersonal.limitText(reason,2000);reasonLabel.append(reason);grid.append(reasonLabel);
  // Reveal an invalid field even when its group was collapsed by the user.
- form.addEventListener('invalid',event=>{const section=event.target.closest('details');if(section)section.open=true;},true);
- const warning=el('div'),status=el('p','','muted'),actions=el('div',undefined,'form-actions'),save=el('button',L('Korrektur lokal speichern','Save correction locally'),'primary'),cancel=el('button',L('Abbrechen / Stand neu laden','Cancel / reload saved data'));
+ form.addEventListener('invalid',event=>{
+  const section=event.target.closest('details');
+  if(section)section.open=true;
+  if(reviewFields.contains(event.target))reviewFields.hidden=false;
+ },true);
+ const warning=el('div'),status=el('p','','muted'),actions=el('div',undefined,'form-actions'),save=el('button',t('Korrektur lokal speichern'),'primary'),cancel=el('button',t('Abbrechen / Stand neu laden'));
  function correctionValues(){
   const fields=Object.fromEntries(new FormData(form));
   // Browsers normalize line endings. Preserve the original text of every untouched control.
   for(const [key,shown] of initialValues)if(fields[key]===shown)fields[key]=job.research[key]||'';
   return fields;
  }
- save.type='submit';cancel.type='button';status.id='correction-save-status';status.setAttribute('role','status');status.setAttribute('aria-live','polite');actions.append(save,cancel,editorCopyButton('correction',()=>confirmedCopy||{job_id:job.id,research_version:job.research_version,fields:correctionValues()}));form.append(grid,warning,actions,status);content.append(form);
- const firstInput=form.querySelector('[name=employer]');
- firstInput.focus({preventScroll:true});
- revealInView(firstInput,{block:'start'});
- form.addEventListener('input',()=>{if(completed||busy)return;dirty=true;confirmed=[];warning.replaceChildren();uiText(save,L('Korrektur lokal speichern','Save correction locally'));if(!uncertain)uiText(status,L('Ungespeicherte Korrektur','Unsaved correction'));});
- function returnToJobFacts(){
-  renderDetail();revealDetail();
-  focusFinderTarget($('correct-research'));
+ const unfinished=()=>[...form.querySelectorAll('input[type=date]')].filter(input=>input.validity.badInput);
+ const copy=editorCopyButton('correction',()=>confirmedCopy||copyWithDates(
+  {job_id:job.id,research_version:job.research_version,fields:correctionValues()},unfinished().map(input=>input.name)));
+ save.type='submit';cancel.type='button';status.id='correction-save-status';status.setAttribute('role','status');status.setAttribute('aria-live','polite');
+ actions.append(save,cancel,copy);form.append(grid,warning,actions,status);content.append(form);
+ const check=dashboardButton(t('Gespeicherten Stand prüfen'),checkCorrection,'check-correction primary');
+ check.hidden=true;cancel.after(check);
+ if(capture){
+  cancel.textContent=t('Zurück zur Erfassung');
+  const returnToCapture=()=>{
+   if(busy)return;
+   if(completed)capture.savedWithoutRefresh(confirmedCopy.confirmed_research_version);
+   else cancel.click();
+  };
+  capture.dialog.oncancel=event=>{event.preventDefault();returnToCapture();};
+  heading.querySelector('h2').id='capture-correction-title';
+  const back=dashboardButton(t('Zurück zur Erfassung'),returnToCapture,'capture-back');
+  heading.prepend(back);
+  const returnAfterSave=dashboardButton(t('Zurück zur Erfassung'),returnToCapture,'capture-saved-back');
+  returnAfterSave.hidden=true;
+  actions.append(returnAfterSave);
  }
- cancel.addEventListener('click',async()=>{if(busy||!mayLeave())return;const controls=[...form.querySelectorAll('input,textarea,button')],disabled=controls.map(x=>x.disabled);busy=true;controls.forEach(x=>x.disabled=true);try{await load();dirty=false;returnToJobFacts();message(L('Stellenstand neu geladen. Keine weiteren Änderungen gespeichert.','Job data reloaded. No further changes were saved.'));}catch(error){uiText(status,CockpitLocale.join([completed?confirmedReloadFailure:L('Neu laden fehlgeschlagen; Eingaben bleiben erhalten.','Reload failed. Your entries are still available.'),localizedError(error)],' '));}finally{busy=false;controls.forEach((x,i)=>x.disabled=disabled[i]);if(completed&&form.isConnected)cancel.focus({preventScroll:true});}});
+ if(recovered){
+  reason.value=recovered.reason;
+  dirty=true;
+  const notice=el('p',recovered.notice,'research-refreshed');
+  notice.tabIndex=-1;heading.append(notice);
+  heading.tabIndex=-1;focusFinderTarget(heading,{block:'start'});
+ }else if(fromSources){
+  const {review_checked_on:day,review_source_url:source}=form.elements;
+  focusFinderTarget(source.value?day:source,{block:'center'});
+ }else focusFinderTarget(form.elements.employer,{block:'start'});
+ form.addEventListener('input',()=>{
+  if(completed||busy)return;
+  if(capture)capture.edited=true;
+  dirty=true;confirmed=[];warning.replaceChildren();save.textContent=t('Korrektur lokal speichern');
+  if(!pending)status.textContent=t('Ungespeicherte Korrektur');
+ });
+ function returnToJobFacts(){
+  if(capture){capture.finish(job.id);return;}
+  renderDetail();revealDetail();
+  focusFinderTarget($(fromSources?'record-source-check':'correct-research'));
+ }
+ async function reloadJob(){
+  const snapshot=await api('/api/state');
+  validateWorkspace(snapshot);
+  const fresh=snapshot.jobs.find(row=>row.id===job.id);
+  if(!fresh||!knownVersion(fresh.research_version)||fresh.research_version<(confirmedCopy?.confirmed_research_version??job.research_version))
+   throw Error(t('Die Stelle fehlt oder der Stand ist älter.'));
+  installState(snapshot);
+  dirty=false;returnToJobFacts();
+ }
+ cancel.addEventListener('click',async()=>{
+  if(capture&&!completed){
+   if(busy)return;
+   if((pending||capture.edited)&&!window.confirm(t('Korrektureditor schließen? Deine ursprüngliche Erfassung bleibt erhalten. Ungespeicherte Eingaben im Editor gehen verloren.')))return;
+   capture.cancel(!!pending);return;
+  }
+  // Reloading a confirmed correction keeps the capture mounted and intact.
+  if(busy||(!capture&&!mayLeave()))return;
+  const controls=[...form.querySelectorAll('input,textarea,button')].map(field=>[field,field.disabled]);
+  busy=true;controls.forEach(([field])=>{field.disabled=true;});
+  try{
+   await reloadJob();
+   message(t('Stellenstand neu geladen. Keine weiteren Änderungen gespeichert.'),'status');
+  }catch(error){
+   status.textContent=(completed?confirmedReloadFailure:t('Neu laden fehlgeschlagen. Eingaben bleiben erhalten.'))+' '+error.message;
+  }finally{
+   busy=false;controls.forEach(([field,disabled])=>{field.disabled=disabled;});
+   if(completed&&form.isConnected)cancel.focus({preventScroll:true});
+  }
+ });
+ async function checkCorrection(){
+  if(busy||!pending||!form.isConnected)return;
+  const [partial]=unfinished();
+  if(partial){
+   if(reviewFields.contains(partial))reviewFields.hidden=false;
+   status.textContent=t('Bitte angefangene Datumsangaben vervollständigen oder leeren.');
+   focusFinderTarget(partial);partial.reportValidity();return;
+  }
+  const local=correctionValues(),original=pending.fields;
+  const controls=[...form.querySelectorAll('input,textarea,button')].map(field=>[field,field.disabled]);
+  busy=true;controls.forEach(([field])=>{field.disabled=true;});
+  try{
+   const snapshot=await api('/api/state');
+   validateWorkspace(snapshot);
+   const fresh=snapshot.jobs.find(row=>row.id===job.id);
+   if(!fresh||!knownVersion(fresh.research_version)||fresh.research_version<job.research_version)
+    throw Error(t('Die Stelle fehlt oder der Stand ist älter.'));
+   if(fresh.research_version===job.research_version){
+    if(correctionFields.some(key=>(fresh.research[key]||'')!==(job.research[key]||'')))
+     throw Error(t('Die Daten haben sich ohne neue Version geändert.'));
+    installState(snapshot);pending=null;confirmed=[];warning.replaceChildren();
+    status.textContent=t('Rechercheversion unverändert. Deine Eingaben sind noch nicht gespeichert.');
+    return;
+   }
+   const applied=fresh.research_version===job.research_version+1&&fresh.last_correction_id===pending.id;
+   const unchanged=Object.keys({...local,...original}).every(key=>local[key]===original[key]);
+   if(applied&&unchanged){
+    installState(snapshot);dirty=false;returnToJobFacts();
+    message(t('Korrektur bestätigt · Rechercheversion ')+fresh.research_version+t('. Keine Daten erneut gesendet.'),'status');
+    return;
+   }
+   const before=applied?original:job.research;
+   const edits=CockpitResearch.correctionEdits(before,local,fresh.research,correctionFields,applied);
+   if(edits.conflicts.length){
+    const context={caption:fresh.research.title+' · '+fresh.research.employer,version:fresh.research_version,
+     display:(key,fields)=>key==='deadline'?deadlineFields.map(name=>labels[name]+' · '+(fields[name]||t('Leer'))).join('\n'):fields[key]};
+    const choices=await CockpitPersonal.chooseConflicts(context,edits.conflicts,
+     {...labels,deadline:t('Frist mit Quellenbeleg')},edits.mine,edits.theirs);
+    if(!choices)throw Error(t('Abgleich abgebrochen.'));
+    for(const key of edits.conflicts)if(choices[key]===edits.mine[key])Object.assign(edits.patch,edits.mine[key]);
+   }
+   // A previous source check is not consent to certify later corrections.
+   const reviewChanged=['record_review','review_source_url','review_checked_on'].some(key=>local[key]!==original[key]);
+   const review=!!local.record_review&&applied&&reviewChanged;
+   const notice=(applied?t('Korrektur bestätigt. Spätere Eingaben bleiben im Formular.'):
+    t('Die gespeicherte Recherche hat sich geändert. Prüfe deine Eingaben im aktuellen Stand.'))+
+    (local.record_review&&!review?t(' Eine weitere Quellenprüfung bitte ausdrücklich auswählen.'):'')+
+    t(' Keine Daten erneut gesendet.');
+   installState(snapshot);
+   renderCorrection(fresh,{patch:edits.patch,notice,review,url:local.review_source_url,
+    checkedOn:local.review_checked_on,reason:applied&&local.reason===original.reason?'':local.reason},capture);
+  }catch(error){
+   status.textContent=t('Stand nicht bestätigt. ')+error.message+t(' Eingaben bleiben erhalten.');
+  }finally{
+   busy=false;
+   if(form.isConnected){
+    controls.forEach(([field,disabled])=>{field.disabled=disabled;});
+    syncActions();focusFinderTarget(pending?check:save);
+   }
+  }
+ }
+ function syncActions(){
+  save.hidden=!!pending||!!capture&&completed;save.disabled=!!pending||completed;check.hidden=!pending;
+  if(capture)actions.querySelector('.capture-saved-back').hidden=!completed;
+  if(!completed)cancel.textContent=capture?t('Zurück zur Erfassung'):pending?t('Verwerfen und neu laden'):t('Abbrechen / Stand neu laden');
+ }
  form.addEventListener('submit',async event=>{
-  event.preventDefault();if(busy||uncertain||completed)return;
+  event.preventDefault();if(busy||pending||completed)return;
   const fields=correctionValues(),patch={};for(const key of correctionFields)if(fields[key]!== (job.research[key]||''))patch[key]=fields[key];
   if(deadlineFields.some(key=>key in patch))for(const key of deadlineFields)patch[key]=fields[key];
   const recordsDeadline=deadlineFields.every(key=>key in patch&&patch[key].trim());
   const review=reviewToggle.checked?{url:fields.review_source_url,checked_on:fields.review_checked_on}:null;
-  if(!Object.keys(patch).length&&!review){uiText(status,L('Keine Stellendaten geändert.','No job details changed.'));return;}
-  const confirmation=confirmed.length
-   ?L('Trotz Dublettenwarnung diese bestehende Stelle getrennt korrigieren? Nichts wird zusammengeführt.','Apply this correction to the existing job separately despite the duplicate warning?')
-   :review
-    ?L('Diese Angaben und deine dokumentierte Quellenprüfung speichern? Persönliche Felder bleiben unverändert.','Save these changes to the research fields and record your source review?')
-    :recordsDeadline
-     ?L('Stellendaten und Fristbeleg speichern? Persönliche Felder bleiben unverändert; keine neue allgemeine Quellenprüfung.','Save the changes to the research fields and the deadline evidence? Use the source review option to record a new overall review.')
-     :L('Diese Stellendaten manuell korrigieren? Persönliche Felder bleiben unverändert; keine neue allgemeine Quellenprüfung.','Manually correct the research fields? Use the source review option to record a new overall review.');
-  if(!window.confirm(String(confirmation)))return;
+  if(!Object.keys(patch).length&&!review){status.textContent=t('Keine Stellendaten geändert.');return;}
+  if(!window.confirm(confirmed.length?t('Trotz Dublettenwarnung diese bestehende Stelle getrennt korrigieren? Nichts wird zusammengeführt.'):review?t('Diese Angaben und deine dokumentierte Quellenprüfung speichern? Persönliche Felder bleiben unverändert.'):recordsDeadline?t('Stellendaten und Fristbeleg speichern? Persönliche Felder bleiben unverändert; keine neue allgemeine Quellenprüfung.'):t('Diese Stellendaten manuell korrigieren? Persönliche Felder bleiben unverändert; keine neue allgemeine Quellenprüfung.')))return;
+  const attemptId=newLocalId('EDIT');
   busy=true;const controls=[...form.querySelectorAll('input,textarea,button')];controls.forEach(x=>x.disabled=true);
   try{
-   const result=await api('/api/correct-research',{id:job.id,version:job.research_version,patch,reason:fields.reason,confirmed_duplicates:confirmed,review});
-   if(result?.id!==job.id||typeof result.changed!=='boolean'||!Number.isInteger(result.version)||result.version!==job.research_version+Number(result.changed))throw newUiError(L('Die Antwort enthält keine gültige Speicherbestätigung.','The response did not contain a valid save confirmation.'));
-   completed=true;dirty=false;
+   const result=await api('/api/correct-research',{language:language.code,id:job.id,edit_id:attemptId,version:job.research_version,patch,reason:fields.reason,
+    confirmed_duplicates:confirmed.map(item=>item.id),confirmed_versions:comparisonVersions(confirmed),review});
+   // correct_research strips outer whitespace except in requirements. A real
+   // change cannot be acknowledged as a no-op at the old version.
+   const changed=!!review||Object.entries(patch).some(([key,value])=>
+    (key==='requirements'?value:value.trim())!==(job.research[key]||''));
+   if(result?.id!==job.id||result.edit_id!==attemptId||result.changed!==changed||
+      !knownVersion(result.version)||result.version!==job.research_version+Number(result.changed))
+    throw Error(t('Die Antwort enthält keine gültige Speicherbestätigung.'));
+   // The original capture can still contain private notes or further rows.
+   completed=true;dirty=!!capture;
    confirmedCopy={job_id:job.id,research_version:job.research_version,confirmed_research_version:result.version,fields,
-    notice:L('Kopie der Eingaben beim bestätigten Speicherversuch. Kein neu gelesener Datenbankstand, kein vollständiges Backup und keine importierbare Vorschlagsdatei.','Copy of the entries from the confirmed save attempt. Reload the app to read the current database contents. Recover text from this file manually or use a database backup for full recovery.')};
-   uiText(status,result.changed?L('Korrektur gespeichert.','Correction saved.'):L('Keine Änderung nötig.','No change needed.'));
+    notice:t('Kopie der Eingaben beim bestätigten Speicherversuch. Kein neu gelesener Datenbankstand, kein vollständiges Backup und keine importierbare Vorschlagsdatei.')};
+   status.textContent=result.changed?t('Korrektur gespeichert.'):t('Keine Änderung nötig.');
    try{
-    await load();returnToJobFacts();
-    const receipt=!result.changed
-     ?L('Keine Stellendaten geändert.','No job details changed.')
-     :review
-      ?L('Stellendaten und eigene Quellenprüfung gespeichert. Keine automatische Verifikation.','Job details and your source review saved based on the information you entered.')
-      :recordsDeadline
-       ?L('Stellendaten und Fristbeleg gespeichert. Persönliche Daten unverändert; keine neue allgemeine Quellenprüfung.','Research changes and deadline evidence saved. To record a new overall review, use the source review option.')
-       :L('Stellendaten manuell korrigiert. Persönliche Daten unverändert; keine neue allgemeine Quellenprüfung.','Manual corrections to the research fields saved. To record a new overall review, use the source review option.');
-    message(receipt);
-   }catch(error){
-    uiText(cancel,L('Stand neu laden','Reload saved data'));cancel.setAttribute('aria-describedby',status.id);
-    const feedback=CockpitLocale.join([confirmedReloadFailure,localizedError(error)],' ');
-    uiText(status,feedback);message(feedback);
+    await reloadJob();
+    const outcome=review?t('Stellendaten und eigene Quellenprüfung gespeichert. Keine automatische Verifikation.'):
+     (recordsDeadline?t('Stellendaten und Fristbeleg gespeichert.'):t('Stellendaten manuell korrigiert.'))+
+     t(' Persönliche Daten unverändert. Keine neue allgemeine Quellenprüfung.');
+    message(result.changed?outcome:t('Keine Stellendaten geändert.'),'status');
    }
+   catch(error){cancel.textContent=t('Stand neu laden');cancel.setAttribute('aria-describedby',status.id);status.textContent=confirmedReloadFailure+' '+error.message;message(status.textContent);}
   }catch(error){
-   if(error.status===409&&Array.isArray(error.details?.duplicates)){confirmed=error.details.duplicates.map(x=>x.id);warning.replaceChildren(el('h3',L('Mögliche Dublette – noch nicht korrigiert','Possible duplicate. Correction pending.')));for(const match of error.details.duplicates)warning.append(el('p',`${match.id} · ${match.employer} · ${match.title}`));uiText(save,L('Trotz Warnung getrennt korrigieren','Correct separately despite warning'));uiText(status,L('Bestehende Einträge prüfen. Keine Zusammenführung.','Review the existing entries. The records will stay separate.'));}
-   else{uncertain=!definiteWriteRejection(error);const feedback=uncertain?L('Speicherung nicht bestätigt; Korrektur kann bereits gespeichert sein. Eingaben bleiben erhalten. Text bei Bedarf kopieren, dann Stand neu laden und vor erneutem Speichern prüfen.','The save is unconfirmed. The correction may already be saved. Your entries remain available. Copy the text if needed, then reload the saved data and check before saving again.'):L('Nicht korrigiert; Eingaben bleiben erhalten. {0}','The correction failed. Your entries are still available. {0}',localizedError(error));uiText(status,feedback);message(feedback);}
-  }finally{busy=false;controls.forEach(x=>x.disabled=false);save.disabled=uncertain||completed;
+   if(error.status===409&&Array.isArray(error.details?.duplicates)&&error.details.duplicates.length){
+    const matches=error.details.duplicates;
+    confirmed=await verifiedMatches(matches);
+    warning.replaceChildren(el('h3',t('Mögliche Dublette – noch nicht korrigiert')));
+    for(const match of matches){
+     const current=matchingJob(match);
+     if(current)warning.append(researchViews.identity({job:current,match,candidate:{...job.research,...patch},
+      heading:t('Nach deiner Korrektur'),open:matches.length===1}));
+     else warning.append(el('p',`${match.id} · ${match.employer} · ${match.title}`));
+    }
+    save.textContent=confirmed.length?t('Trotz Warnung getrennt korrigieren'):t('Erneut prüfen');
+    status.textContent=confirmed.length?t('Die Einträge bleiben getrennt. Prüfe die Unterschiede vor dem Speichern.'):
+     t('Der Vergleich ist nicht mehr aktuell. Prüfe den Bestand vor dem Speichern erneut.');
+    warning.tabIndex=-1;focusFinderTarget(warning,{block:'start'});
+   }
+   else{
+    const rejected=definiteWriteRejection(error);
+    if(!rejected||error.status===409)pending={id:attemptId,fields};
+    status.textContent=!rejected?t('Speicherung nicht bestätigt. Die Korrektur kann bereits gespeichert sein. Beim Prüfen bleiben deine Eingaben erhalten.'):
+     t('Nicht korrigiert. Eingaben bleiben erhalten. ')+error.message;
+   }
+  }finally{busy=false;controls.forEach(x=>x.disabled=false);syncActions();
+   if(pending)focusFinderTarget(check);
    if(completed&&form.isConnected){for(const input of form.querySelectorAll('input,textarea')){if(input.type==='checkbox')input.disabled=true;else input.readOnly=true;}cancel.focus({preventScroll:true});}
   }
  });
@@ -1579,54 +1840,39 @@ function revealDetail(){
 // The browser may normalize line endings when displaying legacy text.
 function personalText(key,caption,raw,{rows=3}={}){
  const label=el('label',caption),input=el('textarea');
- input.id='personal-'+key;label.htmlFor=input.id;input.rows=rows;input.maxLength=50000;
+ input.id='personal-'+key;label.htmlFor=input.id;input.rows=rows;
  input.value=raw;
+ CockpitPersonal.limitText(input);
  let shown=input.value,saved=raw;
  return {label,input,read:()=>input.value===shown?saved:input.value,
-  confirm(value){shown=input.value;saved=value;}};
+  confirm(value){shown=input.value;saved=value;},
+  replace(value){input.value=value;this.confirm(value);this.resetHistory?.();}};
 }
-const personalStatusRefreshers=new WeakMap();
-CockpitLocale.onChange(()=>personalStatusRefreshers.get($('personal-application_status'))?.());
 function personalChoice(key,raw,options,emptyLabel){
  const field=el('div',undefined,'personal-field'),select=el('select'),label=el('label',personalLabels[key]);
  select.id='personal-'+key;select.name=key;label.htmlFor=select.id;
- const priority=key==='priority',custom=personalText(key+'-custom',priority?L('Neue Priorität','New priority'):L('Neuer Status','New status'),'',{rows:1});
+ const priority=key==='priority',custom=personalText(key+'-custom',priority?t('Neue Priorität'):t('Neuer Status'),'',{rows:1});
  const customBox=el('div',undefined,'personal-custom');
  custom.input.dataset.personalCustom=key;customBox.hidden=true;customBox.append(custom.label,custom.input);
- const editOption=el('option',priority?L('Eigene Priorität eingeben …','Enter a custom priority…'):L('Eigenen Status eingeben …','Enter a custom status…'));
+ const editOption=new Option(priority?t('Eigene Priorität eingeben …'):t('Eigenen Status eingeben …'));
  editOption.dataset.customChoice='';
- select.append(editOption);
- let selectedValue=raw;
- const editing=()=>select.selectedOptions[0]===editOption;
- const recorded=new Set(state.jobs.map(job=>job.personal[key]).filter(value=>typeof value==='string'&&value));
- const savedValues=new Set([raw,...[...recorded].sort((a,b)=>a.localeCompare(b,'de'))]);
- const optionNodes=new Map();
- function refreshOptions(keepCustom=editing()){
-  const choices=new Map([['',emptyLabel],...(priority?options:options())]);
-  // Status choices are free text. Only suggestions change with the UI language.
-  for(const value of [...savedValues,selectedValue]){
-   if(!choices.has(value))choices.set(value,value.trim()?value.replace(/\r\n?|\n/g,' ↵ '):L('Gespeicherte Leerzeichen','Saved whitespace'));
-  }
-  for(const [value,option] of optionNodes){
-   if(choices.has(value))continue;
-   option.remove();optionNodes.delete(value);
-  }
-  let next=select.firstElementChild;
-  for(const [value,caption] of choices){
-   let option=optionNodes.get(value);
-   if(!option){
-    option=el('option',caption);option.value=value;optionNodes.set(value,option);
-   }
-   if(option!==next)select.insertBefore(option,next);
-   next=option.nextElementSibling;
-  }
-  let editValue='__custom';
-  while(choices.has(editValue))editValue+='_';
-  editOption.value=editValue;
-  select.value=keepCustom?editValue:selectedValue;
+ const choices=new Map([['',emptyLabel],...options]);
+ function addRecorded(value){
+  if(!choices.has(value))choices.set(value,value.trim()?value.replace(/\r\n?|\n/g,' ↵ '):t('Gespeicherte Leerzeichen'));
  }
- refreshOptions(false);
- if(!priority)personalStatusRefreshers.set(select,refreshOptions);
+ addRecorded(raw);
+ const recorded=new Set(state.jobs.map(job=>job.personal[key]).filter(value=>typeof value==='string'&&value));
+ for(const value of [...recorded].sort(listCollator.compare))addRecorded(value);
+ function setEditValue(){
+  let value='__custom';
+  while(choices.has(value))value+='_';
+  editOption.value=value;
+ }
+ setEditValue();
+ select.append(...Array.from(choices,([value,text])=>new Option(text,value)),editOption);
+ let selectedValue=raw;
+ select.value=raw;
+ const editing=()=>select.selectedOptions[0]===editOption;
  function updateChoice(){
   if(!editing()){selectedValue=select.value;customBox.hidden=true;return;}
   if(!customBox.hidden)return;
@@ -1637,9 +1883,11 @@ function personalChoice(key,raw,options,emptyLabel){
  select.addEventListener('change',updateChoice);
  field.append(label,select,customBox);
  return {field,read:()=>editing()?custom.read():select.value,confirm(value){
-  savedValues.add(value);selectedValue=value;
-  refreshOptions(false);customBox.hidden=true;
- }};
+  if(!choices.has(value)){
+   addRecorded(value);setEditValue();editOption.before(new Option(choices.get(value),value));
+  }
+  select.value=value;selectedValue=value;customBox.hidden=true;
+ },replace(value){this.confirm(value);}};
 }
 function personalDateField(key,raw){
  const field=el('div',undefined,'personal-field personal-date'),calendar=el('input');
@@ -1656,15 +1904,16 @@ function personalDateField(key,raw){
  const nativeInvalid=()=>!useText&&!calendar.validity.valid;
  function updateHint(){
   const hasText=Boolean(value&&!CockpitPlanning.isoDate(value));
-  uiText(hint,hasText&&!useText?L('Freitext bleibt gesetzt, bis du ein Datum wählst.','The text stays in place until you pick a date.'): hasText&&key==='followup_on'?L('In „Heute“ unter „Persönliches Datum klären“.','See “Review personal dates” in Today.'):'');
+  hint.textContent=hasText&&!useText?t('Freitext bleibt gesetzt, bis du ein Datum wählst.'):
+   hasText&&key==='followup_on'?t('In „Heute“ unter „Persönliches Datum klären“.'):
+   key==='applied_on'&&!nativeInvalid()?futureApplicationHint(value):'';
   mode.setAttribute('aria-disabled',String(nativeInvalid()));
  }
  function showMode(){
   calendar.hidden=useText;text.input.hidden=!useText;
   label.htmlFor=(useText?text.input:calendar).id;
-  const caption=useText?L('Kalender','Calendar'):L('Freitext','Free text');
-  uiText(mode,caption);
-  uiAttr(mode,'aria-label',L('{0} für {1}','{0} for {1}',caption,personalLabels[key]));
+  mode.textContent=useText?t('Kalender'):t('Freitext');
+  mode.setAttribute('aria-label',mode.textContent+t(' für ')+personalLabels[key]);
   updateHint();
  }
  function updateNativeDate(){
@@ -1700,43 +1949,66 @@ function personalDateField(key,raw){
   target.focus({preventScroll:true});revealInView(target);
  });
  field.append(label,calendar,text.input,mode,hint);showMode();
- return {field,read:()=>value,nativeInvalid,confirm(saved){value=saved;if(useText)text.confirm(saved);}};
+ return {field,read:()=>value,nativeInvalid,confirm(saved){value=saved;if(useText)text.confirm(saved);},
+  replace(saved){
+   value=saved;useText=Boolean(value&&!CockpitPlanning.isoDate(value));lastNativeInvalid=false;
+   text.replace(value);calendar.value=CockpitPlanning.isoDate(value)||'';showMode();
+  }};
 }
 // Keep the work loop anchored to the overview that opened this job.
 function detailBackButton(job){
  const context=detailOrigin?.jobId===job.id?detailOrigin:null,origin=context?.view;
- const back=el('button',origin==='overview'?L('← Zum Bewerbungsstand','← Application progress'):origin==='today'?L('← Zurück zu Heute','← Back to Today'):origin==='comparison'?L('← Zurück zum Vergleich','← Back to comparison'):L('← Zurück zur Liste','← Back to list'),'back-to-list');back.type='button';
+ const back=el('button',origin==='overview'?t('← Zum Bewerbungsstand'):origin==='today'?t('← Zurück zu Heute'):origin==='comparison'?t('← Zurück zum Vergleich'):t('← Zurück zur Liste'),'back-to-list');back.type='button';
  back.addEventListener('click',async()=>{
   if(busy)return;
   let target;
   if(origin==='comparison'){
    if(!await switchView('jobs',{refresh:true}))return;
    collectionDetailOpen=false;comparisonOpen=true;renderComparison();
-   target=[...document.querySelectorAll('[data-comparison-job-id]')].find(node=>node.dataset.comparisonJobId===job.id)?.querySelector('strong')||$('comparison-title');
+   context.position?.();
+   target=[...document.querySelectorAll('[data-comparison-job-id]')].find(node=>node.dataset.comparisonJobId===job.id)?.querySelector('strong')||comparisonHeading();
    target.tabIndex=-1;
   }else if(origin==='today'&&context.today){
    const saved=context.today;
    if(!await switchView('today',{todayReturn:saved}))return;
    const view=$('today-view'),cards=[...view.querySelectorAll('[data-job-id]')].filter(c=>c.dataset.jobId===job.id);
-   const original=cards.find(c=>c.closest('.plan-section, #today-recent')?.id===saved.group);
-   if(original){
-    target=original.querySelector('button');
+   const original=cards.find(c=>c.closest('.plan-section, #today-recent, #today-resume, #today-changes')?.id===saved.group&&
+    (!saved.changeId||c.dataset.changeId===saved.changeId));
+   if(saved.group==='plan-feedback'&&$('plan-feedback').querySelector('.plan-another')){
+    target=$('plan-feedback').querySelector('.plan-another');
+   }else if(original){
+    target=(context.field==='deadline'&&original.querySelector('.deadline-caution'))||
+     (context.field==='draft'&&original.querySelector('.resume-draft'))||
+     original.querySelector('.plan-card-actions button')||original.querySelector('button');
    }else{
     // Follow a rescheduled personal action, not an unrelated employer deadline
     // on the same job. If that activity is gone, return to the overview title.
     const moved=cards.find(c=>{const section=c.closest('.plan-section');return section&&(section.dataset.kind==='deadline')===saved.deadline;});
     target=moved?.querySelector('h3')||$('today-title');target.tabIndex=-1;
    }
-   const disclosure=target.closest('.plan-disclosure');if(disclosure)disclosure.open=true;
+   const disclosure=target.closest('.plan-disclosure, .recent-changes');if(disclosure)disclosure.open=true;
    if(original)restoreDocumentScroll(saved.scrollTop);
   }else if(origin==='overview'){
    if(!await switchView('overview'))return;
-   const view=$('overview-view'),record=state.jobs.find(item=>item.id===job.id);
-   const status=record?.personal.application_status||'';
-   const group=record&&[...view.querySelectorAll('.overview-group')].find(node=>node.dataset.status===(status.trim()?status:''));
-   const card=group&&[...group.querySelectorAll('[data-job-id]')].find(node=>node.dataset.jobId===job.id);
-   target=card?.querySelector('.overview-job')||group?.querySelector('button')||view.querySelector('h2');
-   if(target.tagName==='H2')target.tabIndex=-1;
+   target=applications.returnTarget(job.id,context.field,context.place);
+   if(context.place){
+    const anchor=target.closest('.application-row')||target;
+    restoreDocumentScroll(window.scrollY+anchor.getBoundingClientRect().top-context.place.top);
+   }
+  }else if(origin==='screening'){
+   collectionDetailOpen=false;syncCollectionLayout();
+   const {receipt,anchor,index,top}=context;
+   if(receipt&&selectionConfirmationMatches(receipt)){
+    selectionConfirmation=receipt;
+    renderSelectionConfirmation();
+   }
+   updateSelectionNote(currentJobList().jobs);
+   restoreDocumentScroll(collectionScrollTop);
+   const note=!receipt&&selectionControls().find(node=>node.dataset.selectionId===job.id)?.closest('.job-choice')?.querySelector('.screening-note');
+   restoreSelection(anchor,index,{top,focus:!note});
+   if(note){note.focus({preventScroll:true});revealInView(note);}
+   rememberListPlace(anchor,{decision:true});
+   return;
   }else{
    collectionDetailOpen=false;syncCollectionLayout();
    const {jobs:filtered}=currentJobList(),index=filtered.findIndex(item=>item.id===job.id);
@@ -1746,7 +2018,9 @@ function detailBackButton(job){
    target??=$('search');
    restoreDocumentScroll(collectionScrollTop);
   }
-  target?.focus({preventScroll:true});revealInView(target);
+  target?.focus({preventScroll:true});
+  const card=target?.closest('.plan-card,.application-row');
+  revealInView(card&&card.getBoundingClientRect().height<window.innerHeight-100?card:target);
  });return back;
 }
 // Keep excerpts and original source text together so expanding a fact preserves reading position.
@@ -1789,13 +2063,12 @@ function researchFactList(job,fields){
    const chars=Array.from(excerpt),prefix=chars.slice(0,max).join('');
    const preview=chars.length>max&&/\S/u.test(chars[max])?prefix.replace(/\s+\S{1,24}$/u,''):prefix;
    const details=el('details',undefined,'fact-full');
-   const caption=repeated?L('Originaltext lesen · {0} gleiche Abschnitte','Read original text · {0} identical sections',repeated.copies):L('Vollständig lesen','Read in full');
+   const caption=repeated?t('Originaltext lesen · ')+repeated.copies+t(' gleiche Abschnitte'):t('Vollständig lesen');
    const toggle=el('summary',caption);
-   uiAttr(toggle,'aria-label',L('{0} · {1}','{0} · {1}',labels[key],caption));
+   toggle.setAttribute('aria-label',labels[key]+' · '+caption);
    details.addEventListener('toggle',()=>{
-    const display=details.open?L('Einklappen','Collapse'):caption;
-    uiText(toggle,display);
-    uiAttr(toggle,'aria-label',L('{0} · {1}','{0} · {1}',labels[key],display));
+    toggle.textContent=details.open?t('Einklappen'):caption;
+    toggle.setAttribute('aria-label',labels[key]+' · '+toggle.textContent);
    });
    details.append(toggle,factParagraph(raw,key));
    definition.append(factParagraph(repeated&&chars.length<=max?preview:preview+' …',key,'fact-excerpt'),details);
@@ -1804,18 +2077,19 @@ function researchFactList(job,fields){
  }
  return list.childElementCount?list:null;
 }
+function editJobFacts(job){
+ if(busy||!mayLeave())return;
+ dirty=false;renderCorrection(job);
+}
 function decisionFacts(job){
  const section=el('section',undefined,'decision-facts');
- const header=el('div',undefined,'facts-heading'),heading=el('h3',L('Konditionen','Conditions'));
+ const header=el('div',undefined,'facts-heading'),heading=el('h3',t('Konditionen'));
  heading.id='decision-facts-title';
- const correct=dashboardButton(undefined,()=>{
-  if(busy||!mayLeave())return;
-  dirty=false;renderCorrection(job);
- });
+ const correct=dashboardButton(t('Stellendaten bearbeiten'),()=>editJobFacts(job));
  correct.id='correct-research';
- uiAttr(correct,'aria-label',L('Stellendaten bearbeiten','Edit job details'));
+ correct.setAttribute('aria-label',t('Stellendaten bearbeiten'));
  correct.replaceChildren(catalogIcon('m3 10.7 7.7-7.7 2.4 2.4-7.7 7.7-3 .6zM9.2 4.5l2.4 2.4','detail-line-icon'),
-  el('span',L('Stellendaten bearbeiten','Edit job details'),'detail-tab-long'),el('span',L('Bearbeiten','Edit'),'detail-tab-short'));
+  el('span',t('Stellendaten bearbeiten'),'detail-tab-long'),el('span',t('Bearbeiten'),'detail-tab-short'));
  section.setAttribute('aria-labelledby',heading.id);
  header.append(heading,correct);
  section.append(header);
@@ -1831,10 +2105,10 @@ function decisionFacts(job){
   conditions.classList.add('profile-conditions');
   for(const [key] of unspecified)conditions.querySelector('[data-fact="'+key+'"]').classList.add('condition-unreported');
   section.append(conditions);
- }else uiText(heading,L('Stellenprofil','Job profile'));
+ }else heading.textContent=t('Stellenprofil');
  const requirements=researchFactList(job,[['requirements',800]]);
  if(requirements){requirements.classList.add('detail-requirements');section.append(requirements);}
- if(!conditions&&!requirements&&!unspecified.length)section.append(el('p',L('Zu Konditionen und Anforderungen liegen keine Angaben vor.','No conditions or requirements are recorded.'),'muted profile-empty'));
+ if(!conditions&&!requirements&&!unspecified.length)section.append(el('p',t('Zu Konditionen und Anforderungen liegen keine Angaben vor.'),'muted profile-empty'));
  return section;
 }
 function deadlineEvidence(job){
@@ -1842,60 +2116,70 @@ function deadlineEvidence(job){
  const panel=el('section',undefined,'deadline-evidence');
  panel.setAttribute('aria-labelledby','job-deadline-title');
  const confirmed=CockpitPlanning.sourcedDeadline(research);
- const heading=el('h3',confirmed?L('Bewerbungsfrist laut Quelle','Application deadline according to source'):L('Fristangabe unvollständig','Incomplete deadline'));heading.id='job-deadline-title';heading.tabIndex=-1;
+ const heading=el('h3',confirmed?t('Bewerbungsfrist laut Quelle'):t('Fristangabe unvollständig'));heading.id='job-deadline-title';heading.tabIndex=-1;
  const identity=el('p',research.title+' · '+research.employer,'sr-only');identity.id='job-deadline-context';
  heading.setAttribute('aria-describedby',identity.id);
- const lead=el('div',undefined,'deadline-source-heading'),day=el('strong',catalogDate(research.deadline_on)||L('Datum fehlt','Date missing'),'deadline-date');
+ const lead=el('div',undefined,'deadline-source-heading'),day=el('strong',catalogDate(research.deadline_on)||t('Datum fehlt'),'deadline-date');
  lead.append(heading,day);panel.append(lead,identity);
  if(research.deadline_note)appendPlanText(panel,research.deadline_note,'deadline');
  const proof=el('div',undefined,'deadline-source-line');
- if(research.deadline_source_url)proof.append(safeLink(research.deadline_source_url,L('Fristquelle öffnen ↗','Open deadline source ↗')));
- proof.append(el('span',research.deadline_checked_on?L('Fristquelle geprüft am {0}','Deadline source checked on {0}',catalogDate(research.deadline_checked_on)):L('Prüftag der Fristquelle offen','Deadline review date missing')));
+ if(research.deadline_source_url)proof.append(safeLink(research.deadline_source_url,t('Fristquelle öffnen ↗')));
+ proof.append(el('span',research.deadline_checked_on?t('Fristquelle geprüft am ')+catalogDate(research.deadline_checked_on):t('Prüftag der Fristquelle offen')));
+ if(confirmed)proof.append(dashboardButton(t('Zur Wiedervorlage'),()=>{
+  if(busy)return;
+  const field=$('personal-followup_on');
+  openDetailTask('application',field.hidden?$('personal-followup_on-text'):field);
+ },'deadline-planning'));
  panel.append(proof);
  return panel;
 }
 function renderResearchDetails(job){
  const body=el('section',undefined,'research-summary research-body');
- body.append(el('h3',L('Quellen & Einordnung','Sources & context'),'workspace-heading'));
+ const header=el('div',undefined,'facts-heading');
+ const record=dashboardButton(t('Eigene Quellenprüfung dokumentieren'),()=>editJobFacts(job));
+ record.id='record-source-check';
+ header.append(el('h3',t('Quellen & Einordnung'),'workspace-heading'),record);
+ body.append(header);
  const {added_on,evidence}=job.research;
  const context=researchFactList(job,[['fit',200],['region',100],['company_context',200]]);
  if(deadlineFields.some(key=>job.research[key]?.trim()))body.append(deadlineEvidence(job));
  if(context)body.append(context);
  if(evidence?.trim()){
   const item=el('section',undefined,'research-evidence');
-  item.append(el('h3',L('Belege & Grenzen','Evidence & limitations')));
+  item.append(el('h3',t('Belege & Grenzen')));
   const note=el('p',evidence,'evidence-original');
   if(evidence.length>320||evidence.trim().split(/\r\n?|\n/).length>4){
    const disclosure=el('details',undefined,'evidence-disclosure');
-   disclosure.append(el('summary',L('Belegnotiz im Wortlaut','Read the original evidence note')),note);item.append(disclosure);
+   disclosure.append(el('summary',t('Belegnotiz im Wortlaut')),note);item.append(disclosure);
   }else item.append(note);
   body.append(item);
  }
  const links=el('div',undefined,'research-links');
- for(const key of ['match_url','metadata_url','sources_url'])if(job.research[key]?.trim())links.append(safeLink(job.research[key],L('{0} ↗','{0} ↗',labels[key])));
+ for(const key of ['match_url','metadata_url','sources_url'])if(job.research[key]?.trim())links.append(safeLink(job.research[key],labels[key]+' ↗'));
  if(links.childElementCount)body.append(links);
- const sourceHistory=acceptedSourceHistory(job);if(sourceHistory)body.append(sourceHistory);
+ const sourceHistory=researchViews.history(job,state.proposals);if(sourceHistory)body.append(sourceHistory);
  const footer=el('div',undefined,'research-footer');
- const recorded=[added_on?.trim()?L('Aufgenommen am {0}','Added on {0}',catalogDate(added_on)):'',job.research.checked_on?.trim()?'':L('Prüftag der Anzeige offen','Job posting review date missing'),knownVersion(job.research_version)?L('Rechercheversion {0}','Research version {0}',job.research_version):''].filter(Boolean);
- if(recorded.length)footer.append(el('span',CockpitLocale.join(recorded)));
- const download=el('a',L('Recherchekontext herunterladen','Download research context'));
- download.href='/api/research-context?id='+encodeURIComponent(job.id);
- download.download='recherche-'+job.id+'.json';
- uiAttr(download,'title',L('Recherche und Basisversion dieser Stelle. Freitexte vor einer Weitergabe prüfen.','Research and base version for this job. Review free-text fields before sharing.'));
+ const recorded=[added_on?.trim()?t('Aufgenommen am ')+catalogDate(added_on):'',job.research.checked_on?.trim()?'':t('Prüftag der Anzeige offen'),knownVersion(job.research_version)?t('Rechercheversion ')+job.research_version:''].filter(Boolean);
+ if(recorded.length)footer.append(el('span',recorded.join(' · ')));
+ const download=el('button',t('Recherchekontext herunterladen'));
+ download.type='button';
+ download.addEventListener('click',()=>downloadWorkspaceFile(download,
+  '/api/research-context?id='+encodeURIComponent(job.id),'application/json','recherche-'+job.id+'.json'));
+ download.title=t('Recherche und Basisversion dieser Stelle. Freitexte vor einer Weitergabe prüfen.');
  footer.append(download);body.append(footer);
  return body;
 }
-const detailTaskLabels={profile:L('Stellenprofil','Job profile'),application:L('Bewerbung','Application'),notes:L('Notizen','Notes'),draft:L('Anschreiben','Cover letter'),sources:L('Quellen','Sources')};
+const detailTaskLabels={profile:t('Stellenprofil'),application:t('Bewerbung'),notes:t('Notizen'),draft:t('Anschreiben'),sources:t('Quellen')};
 let detailTaskJobId=null,activeDetailTask='profile';
 function isWritingTask(task){return task==='notes'||task==='draft';}
 function mountDetailTasks(form,contents,writing,onTaskChange){
  const tabs=el('div',undefined,'detail-tabs');
- tabs.setAttribute('role','tablist');uiAttr(tabs,'aria-label',L('Aufgaben zur Stelle','Tasks for this job'));
+ tabs.setAttribute('role','tablist');tabs.setAttribute('aria-label',t('Aufgaben zur Stelle'));
  form.append(tabs);
  for(const [task,label] of Object.entries(detailTaskLabels)){
-  const tab=el('button',task==='profile'?undefined:label),panel=el('section',undefined,'detail-panel');
+  const tab=el('button',label),panel=el('section',undefined,'detail-panel');
   if(task==='profile'){
-   const long=el('span',label,'detail-tab-long'),short=el('span',L('Profil','Profile'),'detail-tab-short');
+   const long=el('span',label,'detail-tab-long'),short=el('span',t('Profil'),'detail-tab-short');
    long.setAttribute('aria-hidden','true');short.setAttribute('aria-hidden','true');
    tab.replaceChildren(long,short);
   }
@@ -1918,12 +2202,12 @@ function mountDetailTasks(form,contents,writing,onTaskChange){
    tab.setAttribute('aria-selected',String(active));tab.tabIndex=active?0:-1;
    if(!active)form.querySelector('#'+tab.getAttribute('aria-controls')).hidden=true;
   }
-  writing.sync(form.querySelector('#detail-panel-profile'));
+  writing.sync(task,form.querySelector('#detail-panel-profile'));
   onTaskChange();
  }
  function revealFromTab(tab,previous){
   const writingTask=isWritingTask(tab.dataset.detailTab);
-  if(writingTask&&isWritingTask(previous)&&draftLayout.open)return;
+  if(writingTask&&isWritingTask(previous)&&writing.referenceOpen())return;
   const panel=writingTask?writing.surface:form.querySelector('#'+tab.getAttribute('aria-controls'));
   const {top,height}=panel.getBoundingClientRect();
   const viewportBottom=window.visualViewport?window.visualViewport.offsetTop+window.visualViewport.height:window.innerHeight;
@@ -1957,279 +2241,208 @@ function openDetailTask(task,target,options){
  tab.closest('form').dispatchEvent(new CustomEvent('detailtask',{detail:task}));
  focusFinderTarget(target||tab,options);
 }
-function writingPanel(field){
- const body=el('div',undefined,'writing-body');
- body.append(field.label,field.input);
- return body;
-}
-// Layout preferences belong to the browser. The job's versioned personal record contains only its content.
-const draftLayoutKey='jobcockpit.draft.reference';
-const draftLayout={open:false,width:42,height:24,source:'profile'};
-const draftAxes={
- width:{orientation:'vertical',min:30,max:60,decrease:'ArrowLeft',increase:'ArrowRight',label:L('Breite des Seitenbereichs','Side panel width')},
- height:{orientation:'horizontal',min:16,max:40,decrease:'ArrowUp',increase:'ArrowDown',label:L('Höhe des Seitenbereichs','Side panel height')}
-};
-function boundedSplit(value,axis){return Math.max(axis.min,Math.min(axis.max,Math.round(value)));}
-try{
- const saved=JSON.parse(localStorage.getItem(draftLayoutKey));
- if(saved){
-  draftLayout.open=saved.open===true;
-  if(saved.source==='notes')draftLayout.source='notes';
-  for(const [name,axis] of Object.entries(draftAxes))
-   if(Number.isFinite(saved[name]))draftLayout[name]=boundedSplit(saved[name],axis);
- }
-}catch{/* Layout stays available with browser storage disabled. */}
-function storeDraftLayout(){
- try{localStorage.setItem(draftLayoutKey,JSON.stringify(draftLayout));}catch{/* Keep the session preference. */}
-}
-function writingReference(profile,notesInput,draftInput){
- const reference=el('aside',undefined,'draft-reference');
- reference.id='draft-reference';
- const facts=profile.querySelector('.decision-facts'),requirements=facts.querySelector('.detail-requirements');
- const header=el('div',undefined,'draft-reference-head'),title=el('h3',detailTaskLabels.profile);
- const chooser=el('div',undefined,'draft-reference-choice');
- chooser.setAttribute('role','group');uiAttr(chooser,'aria-label',L('Referenz zum Anschreiben','Cover letter reference'));
- const readers={};
- const notesHome=notesInput.parentElement,afterNotes=notesInput.nextSibling;
- let sideNotesScroll=0;
- let lastDraftViewport=null;
- reference.append(header);header.append(title,chooser);
- for(const [key,label] of [['profile',detailTaskLabels.profile],['notes',personalLabels.notes]]){
-  const reader=el('div',undefined,'draft-reference-reader');
-  reader.id='draft-reader-'+key;reader.setAttribute('role','region');
-  if(key==='profile')reader.tabIndex=0;
-  uiAttr(reader,'aria-label',key==='profile'?L('Stellenprofil lesen','Read job profile'):L('Notizen bearbeiten','Edit notes'));
-  reference.append(reader);readers[key]=reader;
-  const button=el('button');button.type='button';button.dataset.source=key;
-  uiAttr(button,'aria-label',label);
-  button.append(el('span',label,'reference-long'),el('span',key==='profile'?L('Profil','Profile'):detailTaskLabels.notes,'reference-short'));
-  button.setAttribute('aria-controls',reader.id);
-  button.addEventListener('click',()=>{
-   if(busy||draftLayout.source===key)return;
-   draftLayout.source=key;storeDraftLayout();sync($('detail-panel-profile'),true);
-  });
-  chooser.append(button);
- }
- const resume=el('button',undefined,'resume-letter');
- resume.type='button';const resumeLabel=L('Zurück zum Anschreiben','Return to cover letter');uiAttr(resume,'aria-label',resumeLabel);
- uiAttr(resume,'title',L('Zurück zum Anschreiben (Esc im Notizfeld)','Return to cover letter (Esc in the notes field)'));
- resume.append(catalogIcon('M2 3v3a3 3 0 0 0 3 3h8m-4-4 4 4-4 4','detail-line-icon'),
-  el('span',resumeLabel,'reference-long'),el('span',detailTaskLabels.draft,'reference-short'));
- reference.append(resume);
- const tabsBottom=()=>draftInput.closest('form').querySelector('.detail-tabs').getBoundingClientRect().bottom;
- const viewportBottom=()=>window.visualViewport?window.visualViewport.offsetTop+window.visualViewport.height:window.innerHeight;
- draftInput.addEventListener('blur',()=>{
-  const bounds=draftInput.getBoundingClientRect();
-  lastDraftViewport=bounds.top<viewportBottom()&&bounds.bottom>tabsBottom()
-   ?{top:bounds.top,width:window.innerWidth}:null;
- });
- notesInput.addEventListener('focus',()=>{
-  if(notesInput.parentElement!==readers.notes)return;
-  // On narrow screens the sticky tabs can cover the side header even while the note is visible.
-  const overlap=tabsBottom()-header.getBoundingClientRect().top;
-  if(overlap>0)restoreDocumentScroll(window.scrollY-overlap);
- });
- function resumeLetter(){
-  if(busy)return;
-  const top=draftInput.scrollTop,left=draftInput.scrollLeft;
-  draftInput.focus({preventScroll:true});
-  draftInput.scrollTop=top;draftInput.scrollLeft=left;
-  const bounds=draftInput.getBoundingClientRect();
-  if(lastDraftViewport?.width===window.innerWidth&&lastDraftViewport.top<viewportBottom()&&lastDraftViewport.top+bounds.height>tabsBottom()){
-   restoreDocumentScroll(window.scrollY+bounds.top-lastDraftViewport.top);
-  }else if(bounds.top>=viewportBottom()||bounds.bottom<=tabsBottom()){
-   revealInView(draftInput);
-  }
- }
- resume.addEventListener('click',resumeLetter);
- notesInput.addEventListener('keydown',event=>{
-  if(event.key!=='Escape'||event.isComposing||notesInput.parentElement!==readers.notes)return;
-  event.preventDefault();event.stopPropagation();resumeLetter();
- });
- function sync(profilePanel,show){
-  const writingLetter=activeDetailTask==='draft';
-  const source=writingLetter?draftLayout.source:'profile';
-  const sideNotes=show&&source==='notes';
-  const wasInSide=notesInput.parentElement===readers.notes;
-  const wasVisible=wasInSide&&notesInput.getClientRects().length>0;
-  if(wasVisible)sideNotesScroll=notesInput.scrollTop;
-  const destination=show?readers.profile:profilePanel;
-  if(profile.parentElement!==destination){
-   if(requirements){
-    if(show)facts.prepend(requirements);
-    else facts.append(requirements);
+const personalEditors=new WeakMap();
+const editorLabels={...personalLabels,cover_letter_draft:t('Anschreiben'),favorite:t('Merken')};
+// A page reload can interrupt even a confirmed save. Store only changed text in
+// this tab on pagehide, never in the durable list preferences or in research.
+const interruptedKey=()=>storageScope()?'jobcockpit.interrupted:'+storageScope():null;
+window.addEventListener('pagehide',event=>{
+ if(event.persisted||!dirty||$('jobs-view').hidden||workspace?.changed)return;
+ const owner=personalEditors.get($('detail').querySelector('form'));
+ const draft=owner?.interruption(),key=interruptedKey();
+ if(!draft||!key)return;
+ try{
+  const entries=CockpitPersonal.readInterruptions(key);
+  entries.push(draft);
+  sessionStorage.setItem(key,JSON.stringify(entries));
+ }catch{/* The leave warning and explicit download work without browser storage. */}
+});
+function renderInterruptions(){
+ const host=$('interrupted-work'),key=interruptedKey();
+ host.replaceChildren();
+ if(!key)return;
+ const copies=CockpitPersonal.readInterruptions(key);
+ for(const entry of [...copies]){
+  const job=state.jobs.find(item=>item.id===entry.id);
+  if(!job||!completePersonalBase(job)||job.personal_version<entry.version)continue;
+  const keys=entry.fields.map(field=>field.key);
+  if(!keys.every(name=>Object.hasOwn(editorLabels,name)&&name!=='favorite'))continue;
+  const remove=()=>{
+   copies.splice(copies.indexOf(entry),1);
+   try{
+    if(copies.length)sessionStorage.setItem(key,JSON.stringify(copies));
+    else sessionStorage.removeItem(key);
+   }catch{/* Reading the copy does not require persistent storage. */}
+  };
+  const savedFields=row=>Object.fromEntries(keys.map(name=>[name,name==='cover_letter_draft'?row.cover_letter_draft:row.personal[name]]));
+  const initial=savedFields(job);
+  if(entry.fields.every(field=>field.value===initial[field.key])){remove();continue;}
+  const item=el('section',undefined,'interrupted-item'),title=el('div');
+  item.dataset.interruptedId=job.id;
+  title.append(el('strong',t('Unterbrochene Eingabe · ')+job.research.title),
+   el('p',job.research.employer+' · '+keys.map(name=>editorLabels[name]).join(', ')+
+    (entry.partial?t(' · Unvollständige Kalenderangabe fehlt.'):'')));
+  const discard=dashboardButton(t('Verwerfen'),()=>{
+   if(!busy&&window.confirm(t('Diese ungespeicherten Eingaben aus dem Tab verwerfen?'))){
+    remove();item.remove();renderToday();renderOverview();
+    if(selected===job.id&&!dirty)renderDetail();
    }
-   destination.append(profile);
-  }
-  reference.hidden=!show;
-  uiAttr(reference,'aria-label',source==='notes'?personalLabels.notes:detailTaskLabels.profile);
-  title.hidden=writingLetter;chooser.hidden=!writingLetter;
-  resume.hidden=!sideNotes;
-  for(const button of chooser.children){
-   const selected=button.dataset.source===source;
-   button.setAttribute('aria-pressed',String(selected));readers[button.dataset.source].hidden=!selected;
-  }
-  // The same textarea owns undo, the selection, and the versioned value in both places.
-  if(sideNotes&&!wasInSide){
-   readers.notes.append(notesInput);
-   uiAttr(notesInput,'aria-label',personalLabels.notes);
-   uiAttr(notesInput,'placeholder',L('Notiz schreiben …','Write a note…'));
-  }else if(!writingLetter&&wasInSide){
-   notesHome.insertBefore(notesInput,afterNotes);
-   uiAttr(notesInput,'aria-label',null);uiAttr(notesInput,'placeholder',null);
-  }
-  if(sideNotes&&!wasVisible)notesInput.scrollTop=sideNotesScroll;
- }
- function focusReader(){
-  (readers.notes.hidden?readers.profile:notesInput).focus({preventScroll:true});
- }
- return {reference,sync,focusReader};
-}
-function writingWorkspace(editors,profile){
- const surface=el('div',undefined,'detail-panel writing-surface'),workspace=el('div',undefined,'draft-workspace');
- const {reference,sync:syncReference,focusReader}=writingReference(profile,editors.notes.field.input,editors.draft.field.input);
- const toggles=[];
- for(const [task,{field,body}] of Object.entries(editors)){
-  const toggle=el('button',undefined,'draft-reference-toggle'),label=el('span');
-  toggle.type='button';toggle.setAttribute('aria-controls',reference.id);
-  if(task==='draft')uiAttr(toggle,'title',L('Stellenprofil oder eigene Notizen neben dem Anschreiben anzeigen','Show the job profile or your notes beside the cover letter'));
-  toggle.append(catalogIcon('M2 3h12v10H2zM7 3v10','detail-line-icon'),label);
-  toggle.addEventListener('click',()=>setOpen(!draftLayout.open));
-  const heading=el('div',undefined,'draft-editor-heading');
-  heading.append(field.label,toggle);body.prepend(heading);body.classList.add('draft-editor');
-  toggles.push({toggle,label,subject:task==='draft'?L('Referenz','reference'):L('Stellenprofil','job profile')});
- }
- surface.append(workspace);workspace.append(reference);
- function sync(profilePanel){
-  const writing=isWritingTask(activeDetailTask),show=writing&&draftLayout.open;
-  surface.hidden=!writing;workspace.toggleAttribute('data-reference-open',show);
-  syncReference(profilePanel,show);
-  for(const {toggle,label,subject} of toggles){
-   toggle.setAttribute('aria-expanded',String(show));
-   uiText(label,show?L('{0} ausblenden','Hide {0}',subject):L('{0} einblenden','Show {0}',subject));
-  }
- }
- function setOpen(open){
-  if(busy)return;
-  draftLayout.open=open;storeDraftLayout();sync($('detail-panel-profile'));
-  if(!open){
-   const input=editors[activeDetailTask].field.input;
-   input.focus({preventScroll:true});revealInView(input);
-  }else{
-   focusReader();
-   const rect=workspace.getBoundingClientRect();
-   if(rect.top>window.innerHeight*.45)revealInView(workspace,{block:'start'});
-  }
- }
- reference.addEventListener('keydown',event=>{
-  if(event.key==='Escape'&&!event.isComposing){event.preventDefault();setOpen(false);}
- });
- for(const [name,axis] of Object.entries(draftAxes)){
-  const horizontal=name==='height',divider=el('div',undefined,'draft-divider');
-  divider.tabIndex=0;divider.setAttribute('role','separator');uiAttr(divider,'aria-label',axis.label);
-  divider.setAttribute('aria-orientation',axis.orientation);divider.setAttribute('aria-controls',reference.id);
-  divider.setAttribute('aria-valuemin',String(axis.min));divider.setAttribute('aria-valuemax',String(axis.max));
-  uiAttr(divider,'title',L('{0} durch Ziehen oder mit den Pfeiltasten anpassen','{0}. Drag or use the arrow keys to adjust.',axis.label));
-  function size(value){
-   const fraction=boundedSplit(value,axis);
-   draftLayout[name]=fraction;
-   if(horizontal)workspace.style.setProperty('--reference-height',fraction+'dvh');
-   else{
-    workspace.style.setProperty('--reference-track',fraction+'fr');
-    workspace.style.setProperty('--editor-track',(100-fraction)+'fr');
+  });
+  const restore=dashboardButton(t('Im Editor wiederherstellen'),async()=>{
+   if(busy||workspace?.changed)return;
+   if(dirty){message(t('Speichere zuerst die offenen Eingaben.'));return;}
+   // A confirmed save can advance the in-memory base even when refreshing
+   // the rest of the workspace failed. Never merge against the old banner.
+   const current=state.jobs.find(row=>row.id===entry.id);
+   if(!current||!completePersonalBase(current)||current.personal_version<entry.version){
+    message(t('Bitte den Stand dieser Stelle neu laden. Die Eingaben bleiben im Tab erhalten.'));return;
    }
-   divider.setAttribute('aria-valuenow',String(fraction));
-   uiAttr(divider,'aria-valuetext',horizontal?L('{0} Prozent der Fensterhöhe','{0} percent of window height',fraction):L('{0} Prozent der Arbeitsfläche','{0} percent of workspace width',fraction));
-  }
-  size(draftLayout[name]);
-  divider.addEventListener('keydown',event=>{
-   if(busy||event.altKey||event.ctrlKey||event.metaKey)return;
-   if(event.key==='Enter'||event.key==='Escape'){event.preventDefault();setOpen(false);return;}
-   const step=event.shiftKey?10:2;
-   const values={Home:axis.min,End:axis.max,[axis.decrease]:draftLayout[name]-step,[axis.increase]:draftLayout[name]+step};
-   if(!Object.hasOwn(values,event.key))return;
-   event.preventDefault();size(values[event.key]);storeDraftLayout();
-  });
-  let drag=null;
-  const coordinate=event=>horizontal?event.clientY:event.clientX;
-  divider.addEventListener('pointerdown',event=>{
-   if(busy||drag||!event.isPrimary||event.button!==0)return;
-   const span=horizontal?reference.getBoundingClientRect().height*100/draftLayout.height:workspace.clientWidth-divider.offsetWidth;
-   if(span<=0)return;
-   event.preventDefault();divider.setPointerCapture(event.pointerId);
-   drag={id:event.pointerId,start:coordinate(event),value:draftLayout[name],span};
-   divider.toggleAttribute('data-dragging',true);
-  });
-  function move(event){
-   size(drag.value+100*(coordinate(event)-drag.start)/drag.span);
-  }
-  divider.addEventListener('pointermove',event=>{if(drag?.id===event.pointerId)move(event);});
-  function finish(event){
-   if(drag?.id!==event.pointerId)return;
-   if(event.type==='pointerup'){move(event);storeDraftLayout();}
-   else size(drag.value);
-   drag=null;divider.removeAttribute('data-dragging');
-   if(divider.hasPointerCapture(event.pointerId))divider.releasePointerCapture(event.pointerId);
-  }
-  for(const type of ['pointerup','pointercancel','lostpointercapture'])divider.addEventListener(type,finish);
-  workspace.append(divider);
+   const stored=savedFields(current);
+   const local=Object.fromEntries(entry.fields.map(field=>[field.key,field.value]));
+   const base=Object.fromEntries(entry.fields.map(field=>[field.key,field.before]));
+   const submitted=current.personal_version>entry.version&&entry.fields.some(field=>field.submitted!==undefined)?
+    Object.fromEntries(entry.fields.map(field=>[field.key,field.submitted??field.before])):null;
+   const {values,conflicts}=CockpitPersonal.reconcile(base,local,stored,submitted);
+   if(conflicts.length){
+    busy=true;
+    try{
+     const chosen=await CockpitPersonal.chooseConflicts(personalConflictContext(current),conflicts,editorLabels,local,stored);
+     if(!chosen)return;
+     Object.assign(values,chosen);
+    }finally{busy=false;}
+   }
+   detailOrigin=null;selected=job.id;comparisonOpen=false;
+   await switchView('jobs');
+   renderList();renderDetail();revealDetail();
+   const task=keys.includes('cover_letter_draft')?'draft':keys.includes('notes')?'notes':'application';
+   personalEditors.get($('detail').querySelector('form')).restore(values,task,task===entry.task?entry.caret:null);
+   remove();item.remove();renderToday();renderOverview();
+  },'primary');
+  item.append(title,restore,discard);host.append(item);
  }
- return {surface,workspace,sync};
 }
-function renderPersonalEditor(job,profile,sources){
+function interruptionFor(id){
+ return [...$('interrupted-work').children].find(item=>item.dataset.interruptedId===id);
+}
+// A source can suggest a day. Only an explicit choice fills the existing
+// personal editor. Its ordinary save, version and recovery rules still apply.
+function reminderAdvice(job,fields,onEdit){
+ const reminder=fields.followup_on,applied=fields.applied_on;
+ const area=el('div',undefined,'reminder-advice'),advice=el('small');
+ advice.id='reminder-deadline';
+ const calendar=reminder.field.querySelector('input');
+ for(const field of reminder.field.querySelectorAll('input,textarea')){
+  field.setAttribute('aria-describedby',field.getAttribute('aria-describedby')+' '+advice.id);
+ }
+ const choose=dashboardButton('',()=>{
+  if(busy||choose.hidden||reminder.read()||reminder.nativeInvalid())return;
+  reminder.replace(choose.value);
+  onEdit();
+  focusFinderTarget(calendar);
+ },'before-deadline');
+ area.append(advice,choose);reminder.field.append(area);
+ return function update(blocked){
+  const current={...job,personal:{...job.personal,applied_on:applied.read()}};
+  const today=collectionCalendarDay(),deadline=CockpitPlanning.deadlineEntry(current,today);
+  area.hidden=!deadline||!!deadline.context;
+  choose.hidden=true;advice.textContent='';
+  if(area.hidden)return;
+  const date=CockpitPlanning.isoDate(reminder.read());
+  const late=Boolean(date&&date>deadline.date);
+  advice.toggleAttribute('data-warning',late);
+  advice.textContent=late?t('Die neue Wiedervorlage liegt nach der Bewerbungsfrist laut Quelle (')+catalogDate(deadline.date)+').':
+   t('Bewerbungsfrist laut Quelle')+' · '+catalogDate(deadline.date);
+  if(blocked||reminder.read()||reminder.nativeInvalid()||applied.nativeInvalid())return;
+  const before=CockpitPlanning.dayBeforeDeadline(current,today);
+  if(!before)return;
+  choose.hidden=false;choose.value=before;
+  choose.textContent=t('Tag vor der Frist')+' · '+catalogDate(before);
+ };
+}
+function renderRecommendation(body,recommendation){
+ body.querySelector('.recommendation-note')?.remove();
+ if(!recommendation)return;
+ const {label,note,sources}=recommendation;
+ const panel=el('aside',undefined,'recommendation-note');
+ panel.tabIndex=-1;
+ panel.append(el('strong',t('Empfehlung')+' · '+label),el('p',note));
+ if(sources.length){
+  const links=el('details');
+  links.append(el('summary',t('Quellen')+' ('+sources.length+')'));
+  for(const url of sources)links.append(safeLink(url,url));
+  panel.append(links);
+ }
+ body.prepend(panel);
+}
+function renderPersonalEditor(job,profile,sources,sectionLink){
+ const screening=detailOrigin?.screening&&detailOrigin.jobId===job.id?detailOrigin:null;
  const form=el('form',undefined,'personal detail-personal job-detail-workspace');form.dataset.editorJob=job.id;
  form.noValidate=true;
  const bar=el('div',undefined,'detail-actionbar'),work=el('div',undefined,'detail-work');
  const selectionState=el('p',undefined,'personal-selection-state');selectionState.tabIndex=-1;
  const selectionValue=el('span');
- selectionState.append(el('span',L('Sichtung','Review'),'personal-selection-label'),' ',selectionValue);
+ selectionState.append(el('span',t('Sichtung'),'personal-selection-label'),' ',selectionValue);
  const overview=el('dl',undefined,'personal-overview');
  const editor=el('div',undefined,'personal-editor');
  const editorFields=el('div',undefined,'personal-editor-fields');
+ const history=el('details',undefined,'personal-history');
  editor.append(editorFields);
  const selectionSupported=Object.hasOwn(job,'selection');
  const selectionRow=el('div',undefined,'personal-selection');
  const savedFavorite=()=>selectionOf(job)==='saved';
  const favoriteInput=el('input');favoriteInput.type='checkbox';favoriteInput.name='favorite';favoriteInput.checked=savedFavorite();favoriteInput.hidden=true;
- const favoriteToggle=el('button',undefined,'favorite-toggle');favoriteToggle.type='button';uiAttr(favoriteToggle,'aria-label',L('Stelle merken','Save job'));
- uiAttr(favoriteToggle,'title',job.viewer_favorite?L('Importierter Viewer-Stern vorhanden. Die aktuelle Auswahl zählt.','A star was imported from the viewer. Your current selection takes precedence.'):L('Wird mit deinen Angaben zur Bewerbung gespeichert','Saved with your application details'));
+ const favoriteToggle=el('button',undefined,'favorite-toggle');favoriteToggle.type='button';favoriteToggle.setAttribute('aria-label',t('Stelle merken'));
+ favoriteToggle.title=job.viewer_favorite?t('Importierter Viewer-Stern vorhanden. Die aktuelle Auswahl zählt.'):t('Wird mit deinen Angaben zur Bewerbung gespeichert');
  function showFavorite(){
-  favoriteToggle.replaceChildren(el('span',favoriteInput.checked?'★':'☆'),el('span',favoriteInput.checked?L('Gemerkt','Saved'):L('Merken','Save job')));
+  favoriteToggle.replaceChildren(el('span',favoriteInput.checked?'★':'☆'),el('span',favoriteInput.checked?t('Gemerkt'):t('Merken')));
   favoriteToggle.firstChild.setAttribute('aria-hidden','true');favoriteToggle.setAttribute('aria-pressed',String(favoriteInput.checked));
  }
  showFavorite();
  favoriteToggle.addEventListener('click',()=>{if(busy)return;favoriteInput.checked=!favoriteInput.checked;favoriteInput.dispatchEvent(new Event('change',{bubbles:true}));});
  favoriteInput.addEventListener('change',showFavorite);
- const statusOptions=()=>Array.from($('status-suggestions').options,option=>{
-  const text=String(CockpitLocale.original(option,'label')??option.value);
-  return [text,text];
- });
- const priorityOptions=[['A',L('A · zuerst','A · first')],['B',L('B · danach','B · next')],['C',L('C · später','C · later')]];
+ const statusOptions=Array.from($('status-suggestions').options,option=>[option.value,option.value]);
+ const priorityOptions=[['A',t('A · zuerst')],['B',t('B · danach')],['C',t('C · später')]];
  const fields={
-  application_status:personalChoice('application_status',job.personal.application_status||'',statusOptions,L('Kein Status','No status')),
-  priority:personalChoice('priority',job.personal.priority||'',priorityOptions,L('Keine Priorität','No priority')),
-  next_step:personalText('next_step',L('Nächster Schritt','Next step'),job.personal.next_step||'',{rows:2}),
+  application_status:personalChoice('application_status',job.personal.application_status||'',statusOptions,t('Kein Status')),
+  priority:personalChoice('priority',job.personal.priority||'',priorityOptions,t('Keine Priorität')),
+  next_step:personalText('next_step',t('Nächster Schritt'),job.personal.next_step||'',{rows:2}),
   followup_on:personalDateField('followup_on',job.personal.followup_on||''),
   applied_on:personalDateField('applied_on',job.personal.applied_on||''),
-  notes:personalText('notes',detailTaskLabels.notes,job.personal.notes||'')
+  notes:personalText('notes',t('Notizen'),job.personal.notes||'')
  };
  for(const key of ['next_step','notes'])fields[key].input.name=key;
  const step=el('div',undefined,'detail-next-step');step.append(fields.next_step.label,fields.next_step.input);
  const choices=el('div',undefined,'detail-choice-grid');choices.append(fields.application_status.field,fields.priority.field);
  const dates=el('div',undefined,'detail-date-grid');dates.append(fields.followup_on.field,fields.applied_on.field);
+ const updateAdvice=reminderAdvice(job,fields,updateDraft);
  editorFields.append(step,dates,choices);
  bar.append(selectionState,selectionRow,overview,favoriteInput);
  work.append(editor);
 
+ const planPrompt=el('div',undefined,'profile-plan');
+ const planFirst=dashboardButton(t('Nächsten Schritt planen'),()=>{
+  if(!busy)openDetailTask('application',fields.next_step.input,{block:'center'});
+ });
+ planFirst.id='profile-plan';
+ planPrompt.append(planFirst,el('span',t('Mit einer Wiedervorlage erscheint die Stelle unter „Heute“.'),'muted'));
+ function updatePlanPrompt(){
+  const empty=profile.querySelector('.profile-empty');
+  if(empty&&!planPrompt.isConnected)empty.after(planPrompt);
+  planPrompt.hidden=!empty||selectionOf(job)==='pass'||
+   ['next_step','followup_on','applied_on'].some(key=>!!fields[key].read().trim());
+ }
  function updateOverview(){
-  const selection=selectionOf(job);selectionState.dataset.decision=selection;uiText(selectionValue,selection==='undecided'?L('Zu sichten','To review'):selectionLabels[selection]);
+  updatePlanPrompt();
+  CockpitPersonal.renderActivity(history,job.activity,editorLabels,selectionLabels);
+  const selection=selectionOf(job);selectionState.dataset.decision=selection;selectionValue.textContent=selection==='undecided'?t('Zu sichten'):selectionLabels[selection];
   overview.replaceChildren();
-  for(const [key,label] of [['application_status',L('Status','Status')],['next_step',L('Nächster Schritt','Next step')],['followup_on',L('Wiedervorlage','Follow-up')]]){
+  for(const [key,label] of [['application_status',t('Status')],['applied_on',applicationCaption(job.personal)],
+                            ['next_step',t('Nächster Schritt')],['followup_on',t('Wiedervorlage')]]){
    const raw=job.personal[key];
    if(!raw?.trim())continue;
    const item=el('div',undefined,'personal-overview-item'),value=el('dd');item.dataset.personalSummary=key;
    item.append(el('dt',label),value);
-   const date=key==='followup_on'&&CockpitPlanning.isoDate(raw);
+   const date=(key==='followup_on'||key==='applied_on')&&CockpitPlanning.isoDate(raw);
    if(date){
     const time=el('time',catalogDate(date));time.dateTime=date;value.append(time);
    }else{
@@ -2246,9 +2459,9 @@ function renderPersonalEditor(job,profile,sources){
  const selectionHint=el('p',undefined,'personal-selection-hint');
  const selectionFeedback=el('div',undefined,'personal-selection-feedback'),selectionStatus=el('p');
  selectionStatus.tabIndex=-1;selectionStatus.setAttribute('role','status');
- const selectionReload=el('button',L('Stand neu laden','Reload saved data'));selectionReload.type='button';selectionReload.hidden=true;
+ const selectionReload=el('button',t('Gespeicherten Stand prüfen'));selectionReload.type='button';selectionReload.hidden=true;
  selectionFeedback.hidden=true;selectionFeedback.append(selectionStatus,selectionReload);
- selectionHint.id='personal-selection-hint';selectionButtons.setAttribute('role','group');uiAttr(selectionButtons,'aria-label',L('Sichtung ändern','Change review decision'));
+ selectionHint.id='personal-selection-hint';selectionButtons.setAttribute('role','group');selectionButtons.setAttribute('aria-label',t('Sichtung ändern'));
  selectionButtons.setAttribute('aria-describedby',selectionHint.id);
  selectionRow.append(selectionButtons,selectionHint);bar.append(selectionFeedback);
  selectionButtons.addEventListener('keydown',event=>{if(event.key==='Enter'&&event.repeat)event.preventDefault();});
@@ -2259,8 +2472,8 @@ function renderPersonalEditor(job,profile,sources){
    if(decision===current)continue;
    const action=selectionActions[decision],button=el('button',undefined,'personal-selection-button');
    button.type='button';button.dataset.selectionAction=decision;
-   button.append(catalogIcon(action.icon,'catalog-action-icon'),el('span',action.label));
-   if(decision==='undecided')uiAttr(button,'aria-label',L('Sichtung zurücksetzen','Reset review decision'));
+   button.append(catalogIcon(action.icon,'catalog-action-icon'),document.createTextNode(action.label));
+   if(decision==='undecided')button.setAttribute('aria-label',t('Sichtung zurücksetzen'));
    button.addEventListener('click',event=>{if(!ignoreSelectionClick(event))changeSelection(decision);});
    selectionButtons.append(button);
   }
@@ -2268,75 +2481,96 @@ function renderPersonalEditor(job,profile,sources){
  if(selectionSupported)renderPersonalSelection();
  else selectionButtons.append(favoriteToggle);
 
- const draft=personalText('cover_letter_draft',L('Anschreiben-Entwurf','Cover letter draft'),job.cover_letter_draft||'');
+ const draft=personalText('cover_letter_draft',t('Anschreiben-Entwurf'),job.cover_letter_draft||'');
  draft.input.name='cover_letter_draft';draft.input.className='cover-draft';
- const notesBody=writingPanel(fields.notes),draftBody=writingPanel(draft);
- if(state.snippets?.length){
-  const toggle=el('button',L('Textbaustein einfügen','Insert a snippet')),snippets=snippetPicker(draft.input,()=>draft.input.dispatchEvent(new Event('input',{bubbles:true})));
-  toggle.type='button';toggle.setAttribute('aria-expanded','false');toggle.setAttribute('aria-controls','draft-snippet-picker');
-  snippets.id='draft-snippet-picker';snippets.hidden=true;
-  toggle.addEventListener('click',()=>{
-   snippets.hidden=!snippets.hidden;toggle.setAttribute('aria-expanded',String(!snippets.hidden));
-  });
-  const picker=el('div',undefined,'writing-snippets');picker.append(toggle,snippets);draftBody.append(picker);
- }
+ const writing=CockpitWriting.create({notes:fields.notes,draft,profile,snippets:state.snippets},{
+  el,icon:catalogIcon,copyFieldText,revealInView,restoreDocumentScroll,isBusy:()=>busy
+ });
+ const {notesBody,draftBody}=writing;
+ renderRecommendation(notesBody,job.recommendation);
 
  function personalValues(){return Object.fromEntries(Object.entries(fields).map(([key,field])=>[key,field.read()]));}
  function incompleteDates(){return ['followup_on','applied_on'].filter(key=>fields[key].nativeInvalid());}
+ function pendingKeys(base,local){
+  // Until readback, both the previous and submitted text could be in the
+  // database. Undoing a sent edit in the meantime is itself an unsaved edit.
+  return Object.keys(editorLabels).filter(key=>base[key]!==local[key]||
+   (mustReload&&attempted&&attempted.values[key]!==local[key]));
+ }
  function changedTasks(){
-  const changes=new Set(incompleteDates().length||favoriteInput.checked!==savedFavorite()?['application']:[]);
-  for(const [key,value] of Object.entries(personalValues())){
-   if(value!==(job.personal[key]||''))changes.add(key==='notes'?'notes':'application');
-  }
-  if(draft.read()!==(job.cover_letter_draft||''))changes.add('draft');
+  const changes=new Set(incompleteDates().length?['application']:[]);
+  for(const key of pendingKeys(valuesOf(job),currentValues()))
+   changes.add(key==='notes'?'notes':key==='cover_letter_draft'?'draft':'application');
   return changes;
  }
  function editorSnapshot(){
   const values={...personalValues(),cover_letter_draft:draft.read(),favorite:favoriteInput.checked};
   const snapshot={job_id:job.id,personal_version:job.personal_version,fields:values};
-  const incomplete=incompleteDates();
-  if(incomplete.length){
-   // Browsers expose no text value for unfinished native date segments.
-   for(const key of incomplete)delete values[key];
-   snapshot.incomplete_calendar_fields=incomplete;
-  }
-  return snapshot;
+  return copyWithDates(snapshot,incompleteDates());
  }
- const missingBase=completePersonalBase(job)?'':L('Persönliche Felder oder Versionsangaben fehlen. Lade den Stand neu, um zu speichern.','Personal fields or version information is missing. Reload the saved data before saving.');
- let selectionNeedsReload=uncertainSelections.has(job.id)||Boolean(selectionSupported&&missingBase);
- const initialWarning=missingBase||(selectionNeedsReload?L('Die aktuelle Sichtung muss neu geladen werden.','Reload the current review decision.'):'');
- if(selectionNeedsReload)uiText(selectionStatus,initialWarning);
+ const valueLabels=editorLabels;
+ const valuesOf=record=>({
+  ...Object.fromEntries(Object.keys(personalLabels).map(key=>[key,record.personal[key]||''])),
+  cover_letter_draft:record.cover_letter_draft||'',favorite:isFavorite(record)
+ });
+ function currentValues(){return {...personalValues(),cover_letter_draft:draft.read(),favorite:favoriteInput.checked};}
+ const changedKeys=(a,b)=>Object.keys(valueLabels).filter(key=>a[key]!==b[key]);
+ const describe=keys=>keys.map(key=>valueLabels[key]).join(', ');
+ let attempted=null,receiptText='';
+ const missingBase=completePersonalBase(job)?'':t('Persönliche Felder oder Versionsangaben fehlen. Lade den Stand neu, um zu speichern.');
+ let selectionNeedsReload=unconfirmedPersonal.has(job.id)||Boolean(selectionSupported&&missingBase);
+ const initialWarning=missingBase||(selectionNeedsReload?t('Vor dem Speichern den persönlichen Stand prüfen.'):'');
+ if(selectionNeedsReload)selectionStatus.textContent=initialWarning;
  let mustReload=Boolean(initialWarning),showReload=mustReload,recoveryReason=initialWarning;
- const savedFeedback=L('Gespeicherter Stand','Saved data');
+ const savedFeedback=t('Gespeicherter Stand');
  let feedback=initialWarning||savedFeedback,kind=initialWarning?'warning':'status';
  const buttons=[];
  function makeActions(task,body,id){
-  const row=el('div',undefined,'personal-actions'),save=el('button',L('Speichern','Save'),'primary');
+  const row=el('div',undefined,'personal-actions'),save=el('button',t('Speichern'),'primary');
   const status=el('p',undefined,'personal-save-feedback');status.id=id;status.tabIndex=-1;status.setAttribute('aria-atomic','true');
   const copy=editorCopyButton('personal',editorSnapshot);
-  const reload=el('button',L('Stand neu laden','Reload saved data'));reload.type='button';
-  const controls=el('div',undefined,'personal-action-buttons');controls.append(save,copy,reload);
+  const reload=el('button',t('Gespeicherten Stand prüfen'),'check-personal');reload.type='button';
+  const controls=el('div',undefined,'personal-action-buttons');controls.append(save,reload,copy);
   save.type='submit';save.setAttribute('aria-describedby',id);
   buttons.push({task,row,save,status,copy,reload,controls});
   reload.addEventListener('click',()=>reloadEditor(status));
-  // After an unconfirmed save the focused message leads directly to copy, then readback.
+  // The next Tab after a failed save goes directly to readback.
   row.append(status,controls);body.append(row);
  }
  makeActions('application',work,'personal-save-feedback');
+ work.append(history);
  makeActions('notes',notesBody,'writing-save-feedback');
+ let continueScreening;
+ if(screening){
+  continueScreening=dashboardButton(screening.view==='comparison'?t('Zurück zum Vergleich'):t('Weiter sichten'),
+   ()=>$('detail').querySelector('.back-to-list').click(),'continue-screening');
+  notesBody.querySelector('.personal-actions').append(continueScreening);
+ }
  makeActions('draft',draftBody,'draft-save-feedback');
  selectionReload.addEventListener('click',()=>reloadEditor(selectionStatus));
- form.append(bar);
- const writing=writingWorkspace({notes:{field:fields.notes,body:notesBody},draft:{field:draft,body:draftBody}},profile);
- mountDetailTasks(form,{profile,application:work,notes:notesBody,draft:draftBody,sources},writing,updateActions);
+ const researchNotice=el('p',undefined,'research-refreshed');
+ researchNotice.setAttribute('role','status');
+ form.append(bar,researchNotice);
+ mountDetailTasks(form,{profile,application:work,notes:notesBody,draft:draftBody,sources},writing,()=>{
+  if(sectionLink){
+   sectionLink.href='#job/'+job.local_ref+'/'+activeDetailTask;
+   sectionLink.setAttribute('aria-label',detailTaskLabels[activeDetailTask]+' · '+sectionLink.title);
+   if(sectionLink.isConnected)syncSavedAddress();
+  }
+  updateActions();
+ });
  function updateActions(){
   const changed=changedTasks();
+  updateAdvice(mustReload);
+  writing.updateTools();
   const hasIncompleteDate=incompleteDates().length>0;
   for(const tab of form.querySelectorAll('[data-detail-tab]')){
    const task=tab.dataset.detailTab,hasChanges=changed.has(task);
    tab.toggleAttribute('data-dirty',hasChanges);
-   uiAttr(tab,'aria-label',hasChanges?L('{0}, ungespeicherte Änderungen','{0}, unsaved changes',detailTaskLabels[task]):task==='profile'?detailTaskLabels[task]:null);
+   if(hasChanges||task==='profile')tab.setAttribute('aria-label',detailTaskLabels[task]+(hasChanges?t(', ungespeicherte Änderungen'):''));
+   else tab.removeAttribute('aria-label');
   }
+  if(continueScreening)continueScreening.hidden=dirty||showReload||!screening.noted;
   for(const row of buttons){
    const active=row.task===activeDetailTask;
    row.row.hidden=!dirty&&!showReload&&feedback===savedFeedback;
@@ -2344,18 +2578,22 @@ function renderPersonalEditor(job,profile,sources){
    if(active)row.status.setAttribute('role',kind==='error'?'alert':'status');
    else row.status.removeAttribute('role');
    row.status.setAttribute('aria-live',active?(kind==='error'?'assertive':'polite'):'off');
-   if(row.lastFeedback!==feedback){uiText(row.status,feedback);row.lastFeedback=feedback;}
-   uiText(row.save,[...changed].some(task=>task!==row.task)?L('Alle Änderungen speichern','Save all changes'):L('Speichern','Save'));
+   const detail=dirty&&!mustReload&&kind==='status'?describe(changedKeys(valuesOf(job),currentValues())):receiptText;
+   if(row.status.textContent!==feedback+detail){
+    row.status.textContent=feedback;
+    if(detail)row.status.append(el('span',detail,'personal-save-detail'));
+   }
+   row.save.textContent=[...changed].some(task=>task!==row.task)?t('Alle Änderungen speichern'):t('Speichern');
    row.save.setAttribute('aria-disabled',String(!dirty||mustReload||hasIncompleteDate));
    row.save.hidden=!dirty||mustReload;
-   uiText(row.copy,hasIncompleteDate?L('Übrige Eingaben herunterladen','Download the remaining entries'):L('Eingabekopie herunterladen','Download a copy of your entries'));
+   row.copy.textContent=hasIncompleteDate?t('Übrige Eingaben herunterladen'):t('Eingabekopie herunterladen');
    row.copy.hidden=!dirty&&!showReload;
    row.reload.hidden=!showReload;
    row.controls.hidden=row.save.hidden&&row.copy.hidden&&row.reload.hidden;
   }
   if(selectionSupported){
    for(const button of selectionButtons.children)button.setAttribute('aria-disabled',String(dirty||mustReload));
-   uiText(selectionHint,dirty&&!mustReload?L('Vor der Sichtung Änderungen speichern.','Save your changes before updating the review decision.'):'');
+   selectionHint.textContent=dirty&&!mustReload?t('Vor der Sichtung Änderungen speichern.'):'';
    selectionHint.hidden=!selectionHint.textContent;
   }
   selectionReload.hidden=!selectionNeedsReload;
@@ -2366,63 +2604,139 @@ function renderPersonalEditor(job,profile,sources){
  }
  function setSelectionFeedback(text,role='status'){
   selectionStatus.setAttribute('role',role);
-  uiText(selectionStatus,text);updateActions();
+  selectionStatus.textContent=text;updateActions();
  }
  function focusFeedback(){
-  focusFinderTarget(buttons.find(row=>row.task===activeDetailTask)?.status);
+  const action=buttons.find(row=>row.task===activeDetailTask);
+  if(!action)return;
+  action.status.focus({preventScroll:true});
+  revealInView(action.row);
  }
  function lock(){
   busy=true;
-  const controls=[...form.querySelectorAll('input,textarea,select,button')].map(control=>[control,control.disabled]);
+  const controls=[...$('detail').querySelectorAll('input,textarea,select,button')].map(control=>[control,control.disabled]);
   for(const [control] of controls)control.disabled=true;
-  return ()=>{busy=false;for(const [control,disabled] of controls)control.disabled=disabled;};
+  return ()=>{
+   busy=false;
+   for(const [control,disabled] of controls)control.disabled=disabled;
+   writing.syncHistory();
+  };
  }
- function updateDraft(){
-  if(busy)return;
+ function updateDraft(event){
+  if(busy||event?.target?.closest('.snippet-picker'))return;
+  updatePlanPrompt();
   dirty=changedTasks().size>0;
+  if(!mustReload)receiptText='';
   if(mustReload)updateActions();
-  else if(incompleteDates().length)setFeedback(L('Ungespeicherte Änderungen · Datum vervollständigen oder leeren.','Unsaved changes · Complete or clear the date.'),'warning');
-  else setFeedback(dirty?L('Ungespeicherte Änderungen','Unsaved changes'):savedFeedback);
+  else if(incompleteDates().length)setFeedback(t('Ungespeicherte Änderungen · Datum vervollständigen oder leeren.'),'warning');
+  else setFeedback(dirty?t('Ungespeicherte Änderungen'):savedFeedback);
  }
+ form.addEventListener('keydown',event=>{
+  if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==='s'&&!event.altKey&&!event.isComposing){
+   event.preventDefault();
+   if(busy||event.repeat)return;
+   // Sources and profile belong to this editor too. Reveal the receipt in
+   // a changed tab without recreating the fields or moving the text caret.
+   const fromReference=['profile','sources'].includes(activeDetailTask);
+   if(fromReference){
+    const changed=changedTasks();
+    const task=['draft','notes','application'].find(key=>changed.has(key));
+    if(!task&&!showReload)return;
+    openDetailTask(task||'application');
+   }
+   if(mustReload||unconfirmedPersonal.has(job.id)){focusFeedback();return;}
+   form.requestSubmit();
+   if(fromReference&&!incompleteDates().length)focusFeedback();
+  }
+ });
  form.addEventListener('input',updateDraft);
  form.addEventListener('change',updateDraft);
 
+ // A GET is safe even if the previous POST committed. Keep mounted controls,
+ // caret positions and subsequent edits. Only overlap requires a human choice.
  async function reloadEditor(status){
-  if(busy||!mayLeave())return;
-  const fromSelection=status===selectionStatus,unlock=lock();
-  if(fromSelection)setSelectionFeedback(L('Stand wird geladen …','Loading saved data…'));
-  else setFeedback(L('Stand wird geladen …','Loading saved data…'));
+  if(busy||!form.isConnected)return;
+  if(incompleteDates().length){openDetailTask('application');form.reportValidity();return;}
+  const fromSelection=status===selectionStatus;
+  const local=currentValues(),base=valuesOf(job),unlock=lock();
+  if(fromSelection)setSelectionFeedback(t('Stand wird geprüft …'));
+  else setFeedback(t('Stand wird geprüft …'));
+  let done=false;
   try{
-   await load();dirty=false;renderDetail();revealDetail();
-   if(fromSelection)focusFinderTarget($('detail').querySelector('.personal-selection-state'));
-   else openDetailTask(activeDetailTask);
+   const snapshot=await api('/api/state');
+   validateWorkspace(snapshot);
+   const fresh=snapshot.jobs.find(item=>item.id===job.id);
+   if(!fresh||!completePersonalBase(fresh)||fresh.personal_version<job.personal_version)
+    throw Error(t('Für diese Stelle fehlt ein verlässlicher persönlicher Stand.'));
+   const stored=valuesOf(fresh);
+   if(completePersonalBase(job)&&fresh.personal_version===job.personal_version&&changedKeys(base,stored).length)
+    throw Error(t('Geänderte Angaben ohne neue Version. Arbeitsdatei prüfen.'));
+   const submitted=attempted&&fresh.personal_version>job.personal_version?attempted.values:null;
+   const match=submitted&&!changedKeys(submitted,stored).length;
+   const {values,conflicts,fromStorage}=CockpitPersonal.reconcile(base,local,stored,submitted);
+   if(conflicts.length){
+    const choices=await CockpitPersonal.chooseConflicts(personalConflictContext(fresh),conflicts,valueLabels,local,stored);
+    if(!choices)throw Error(t('Abgleich abgebrochen.'));
+    Object.assign(values,choices);
+   }
+   const researchChanged=job.research_version!==fresh.research_version;
+   installState(snapshot);
+   Object.assign(job,{personal:fresh.personal,personal_version:fresh.personal_version,activity:fresh.activity,last_draft_seq:fresh.last_draft_seq,
+    favorite:fresh.favorite,cover_letter_draft:fresh.cover_letter_draft});
+   if(selectionSupported)job.selection=fresh.selection;
+   for(const [key,field] of Object.entries({...fields,cover_letter_draft:draft})){
+    if(values[key]!==local[key])field.replace(values[key]);
+    else if(values[key]===stored[key])field.confirm(stored[key]);
+   }
+   favoriteInput.checked=values.favorite;showFavorite();
+   mustReload=false;selectionNeedsReload=false;showReload=false;recoveryReason='';
+   dirty=changedTasks().size>0;
+   updateOverview();
+   if(selectionSupported)renderPersonalSelection();
+   const remaining=changedKeys(stored,values);
+   const parts=[t('Persönliche Version ')+job.personal_version];
+   if(match)parts.push((dirty?t('Speicherung bestätigt · '):t('Gespeichert: '))+describe(attempted.keys));
+   else if(fromStorage.length)parts.push(t('Aktualisiert: ')+describe(fromStorage));
+   if(remaining.length)parts.push((match?t('Später geändert, noch nicht gespeichert · '):t('Noch nicht gespeichert · '))+describe(remaining));
+   if(researchChanged)parts.push(t('Das Stellenprofil wurde aktualisiert.'));
+   receiptText=parts.join(' · ');
+   const text=dirty
+    ?(match?t('Deine letzten Änderungen sind noch nicht gespeichert.'):t('Stand geprüft. Deine Änderungen sind noch nicht gespeichert.'))
+    :(match?t('Speicherung bestätigt.'):t('Gespeicherter Stand geprüft.'));
+   attempted=null;
+   setSelectionFeedback(fromSelection?t('Stand geprüft. ')+selectionLabels[selectionOf(job)]:'');
+   setFeedback(text,dirty||researchChanged?'warning':'status');
+   done=true;
   }catch(error){
-   const notice=CockpitLocale.join([recoveryReason,L('Stand konnte nicht geladen werden. Eingaben sind weiter verfügbar.','Could not reload saved data. Your entries are still available.'),localizedError(error)].filter(Boolean),' ');
+   const notice=[recoveryReason,t('Stand konnte nicht geladen werden. Eingaben sind weiter verfügbar.'),error.message].filter(Boolean).join(' ');
    if(fromSelection)setSelectionFeedback(notice,'alert');
-   else setFeedback(notice,'error');
+   setFeedback(notice,'error');
   }finally{
    unlock();
-   if(form.isConnected)focusFinderTarget(status);
+   if(form.isConnected){
+    if(fromSelection)focusFinderTarget(done?selectionState:status);
+    else focusFeedback();
+   }
   }
  }
  async function changeSelection(decision){
-  if(busy||dirty||mustReload||!form.isConnected||decision===selectionOf(job))return;
+  if(busy||dirty||mustReload||unconfirmedPersonal.has(job.id)||!form.isConnected||decision===selectionOf(job))return;
   const trigger=document.activeElement;
   const unlock=lock();
-  setSelectionFeedback(L('Sichtung wird gespeichert …','Saving review decision…'));
+  setSelectionFeedback(t('Sichtung wird gespeichert …'));
   let receipt;
   try{
    receipt=await requestSelection(job.id,job.personal_version,decision);
   }catch(error){
    if(!definiteWriteRejection(error)||error.status===409||error.beforeWrite===true){
-    selectionNeedsReload=true;mustReload=true;showReload=true;uncertainSelections.add(job.id);
-    recoveryReason=L('Die aktuelle Sichtung muss neu geladen werden. {0}','Reload the current review decision. {0}',localizedError(error));
+    selectionNeedsReload=true;mustReload=true;showReload=true;unconfirmedPersonal.add(job.id);
+    recoveryReason=t('Die aktuelle Sichtung muss neu geladen werden. ')+error.message;
     setSelectionFeedback(recoveryReason,'alert');setFeedback(recoveryReason,'error');renderList();
-   }else setSelectionFeedback(L('Sichtung nicht gespeichert. {0}','Review decision could not be saved. {0}',localizedError(error)),'alert');
+   }else setSelectionFeedback(t('Sichtung nicht gespeichert. ')+error.message,'alert');
   }finally{unlock();}
   const moveFocus=document.activeElement===document.body||document.activeElement===trigger;
   if(!receipt){if(moveFocus)focusFinderTarget(selectionStatus);return;}
-  const confirmed={selection:decision,favorite:decision==='saved',personal_version:receipt.version};
+  const confirmed=confirmedSelection(job,receipt);
   Object.assign(job,confirmed);
   const current=state.jobs.find(item=>item.id===job.id);if(current&&current!==job)Object.assign(current,confirmed);
   favoriteInput.checked=confirmed.favorite;showFavorite();
@@ -2432,38 +2746,67 @@ function renderPersonalEditor(job,profile,sources){
  }
  form.addEventListener('submit',async event=>{
   event.preventDefault();
-  if(busy||mustReload||!changedTasks().size)return;
+  if(busy||mustReload||unconfirmedPersonal.has(job.id)||!form.isConnected||!changedTasks().size)return;
   if(incompleteDates().length){openDetailTask('application');form.reportValidity();return;}
   const trigger=form.contains(document.activeElement)?document.activeElement:null;
   const payload=personalValues(),optional={},submittedVersion=job.personal_version;
   if(typeof job.cover_letter_draft==='string'||draft.read())optional.cover_letter_draft=draft.read();
-  if(typeof job.favorite==='boolean'||favoriteInput.checked!==savedFavorite())optional.favorite=favoriteInput.checked;
+  if(!selectionSupported&&(typeof job.favorite==='boolean'||favoriteInput.checked!==savedFavorite()))optional.favorite=favoriteInput.checked;
+  const values=currentValues(),keys=changedKeys(valuesOf(job),values);
+  receiptText='';
   const unlock=lock();
   let failed=false;
-  setFeedback(L('Wird gespeichert …','Saving…'));
+  setFeedback(t('Wird gespeichert …'));
   try{
-   const result=await api('/api/personal',{id:job.id,personal:payload,version:submittedVersion,...optional});
-   if(!Number.isInteger(result?.version)||result.version!==submittedVersion+1)throw newUiError(L('Ungültige Speicherbestätigung.','Invalid save confirmation.'));
-   const confirmed={...optional,personal:payload,personal_version:result.version};
-   if('favorite' in optional&&Object.hasOwn(job,'selection'))
-    confirmed.selection=optional.favorite?'saved':selectionOf(job)==='pass'?'pass':'undecided';
+   const result=await requestPersonal(job.id,submittedVersion,payload,optional);
+   const confirmed=confirmedPersonal(job,result,payload,optional);
    Object.assign(job,confirmed);
    const current=state.jobs.find(item=>item.id===job.id);if(current&&current!==job)Object.assign(current,confirmed);
    for(const [key,field] of Object.entries(fields))field.confirm(payload[key]);
    if('cover_letter_draft' in optional)draft.confirm(optional.cover_letter_draft);
-   dirty=false;showReload=false;
+   dirty=false;showReload=false;attempted=null;
+   receiptText=describe(keys)+t(' · Persönliche Version ')+result.version;
    updateOverview();
-   setFeedback(L('Lokal gespeichert. Kein Versand.','Saved locally. Nothing was sent.'));
-   try{await load();}catch(error){
-    showReload=true;setFeedback(L('Lokal gespeichert. Die Anzeige konnte nicht aktualisiert werden. {0}','Saved locally. The display could not be updated. {0}',localizedError(error)),'warning');
+   setFeedback(t('Speicherung bestätigt. Stand wird aktualisiert …'));
+   try{
+    await reloadAfterWrite(job.id);
+    const fresh=state.jobs.find(item=>item.id===job.id);
+    if(!fresh||fresh.personal_version!==result.version||changedKeys(valuesOf(fresh),valuesOf(job)).length){
+     mustReload=true;showReload=true;unconfirmedPersonal.add(job.id);
+     recoveryReason=t('Deine Änderungen sind gespeichert. Der aktuelle Stand weicht ab. Bitte vor weiteren Änderungen abgleichen.');
+     setFeedback(recoveryReason,'warning');
+    }else{
+     job.activity=fresh.activity;
+     job.last_draft_seq=fresh.last_draft_seq;
+     if(screening&&keys.includes('notes')){
+      // Only carry this decision through our own verified write. Never rebase
+      // undo onto a version supplied by another tab or an uncertain save.
+      const {receipt}=screening;
+      if(receipt?.version===submittedVersion&&selectionOf(fresh)===receipt.decision){
+       receipt.version=result.version;
+       receipt.noted=!!fresh.personal.notes.trim();
+       receipt.feedback=receipt.noted?t('Gemerkt · Notiz gespeichert. Beim Aufheben bleibt die Notiz erhalten.'):'';
+      }
+      screening.noted=true;
+     }
+     updateOverview();
+     setFeedback(t('Lokal gespeichert. Kein Versand.'));
+    }
+   }catch(error){
+    showReload=true;setFeedback(t('Lokal gespeichert. Die Anzeige konnte nicht aktualisiert werden. ')+error.message,'warning');
    }
   }catch(error){
    const rejected=definiteWriteRejection(error);
    const conflict=error.status===409||/zwischenzeitlich geändert/i.test(error.details?.error||'');
    mustReload=!rejected||conflict||error.beforeWrite===true;showReload=mustReload;
-   const notice=rejected?L('Nicht gespeichert. Eingaben sind weiter verfügbar. {0}','The save failed. Your entries are still available. {0}',localizedError(error)):
-    L('Speichern nicht bestätigt. Die Eingaben können bereits gespeichert sein. Lade eine Eingabekopie herunter und prüfe den gespeicherten Stand. {0}','The save is unconfirmed. Your entries may already be saved. Download a copy of your entries and check the saved data. {0}',localizedError(error));
+   if(mustReload){
+    attempted=!rejected?{values,keys}:null;
+    unconfirmedPersonal.add(job.id);renderList();
+   }
+   const notice=rejected?t('Nicht gespeichert. Eingaben sind weiter verfügbar. ')+error.message:
+    t('Speichern nicht bestätigt. Die Eingaben können bereits gespeichert sein. Prüfe den Stand, bevor du erneut speicherst.');
    recoveryReason=mustReload?notice:'';
+   if(mustReload)receiptText=describe(keys)+' · '+job.research.employer;
    setFeedback(notice,'error');
    failed=true;
   }finally{
@@ -2473,6 +2816,52 @@ function renderPersonalEditor(job,profile,sources){
     if(trigger.closest('[hidden]'))focusFeedback();
     else trigger.focus({preventScroll:true});
    }
+  }
+ });
+ personalEditors.set(form,{
+  syncResearch(fresh){
+   if(fresh&&JSON.stringify(fresh.recommendation)!==JSON.stringify(job.recommendation)){
+    job.recommendation=fresh.recommendation;
+    renderRecommendation(notesBody,job.recommendation);
+   }
+   if(!fresh||!knownVersion(fresh.research_version)||fresh.research_version===job.research_version)return;
+   const changed=Object.keys(fresh.research).filter(key=>fresh.research[key]!==job.research[key]&&labels[key]);
+   Object.assign(job,{research:fresh.research,research_version:fresh.research_version,catalog:fresh.catalog});
+   // Keep the actual writing controls, undo stack, focus and side-by-side
+   // layout. Only replace the parts owned by research.
+   const area=$('detail'),head=area.querySelector('.job-detail-header');
+   head.replaceChildren(...renderJobHeader(job).childNodes);
+   const context=area.querySelector('.detail-navigation-job');
+   context.textContent=[job.research.title,job.research.employer].filter(Boolean).join(' · ');
+   context.title=context.textContent;
+   detailHeaderObserver?.disconnect();detailHeaderObserver?.observe(head.querySelector('h2'));
+   const facts=decisionFacts(job),requirements=facts.querySelector('.detail-requirements');
+   if(requirements&&profile.closest('.draft-reference'))facts.prepend(requirements);
+   profile.replaceChildren(facts);
+   updatePlanPrompt();
+   sources.replaceChildren(...renderResearchDetails(job).childNodes);
+   updateAdvice(mustReload);
+   researchNotice.textContent=t('Stellenprofil aktualisiert')+(changed.length?' · '+changed.map(key=>labels[key]).join(', '):'');
+  },
+  interruption(){
+   const base=valuesOf(job),local=currentValues();
+   const invalid=incompleteDates();
+   const keys=pendingKeys(base,local).filter(key=>!invalid.includes(key)&&key!=='favorite');
+   if(!keys.length)return null;
+   const field=activeDetailTask==='notes'?fields.notes.input:draft.input;
+   return {id:job.id,version:job.personal_version,task:activeDetailTask,caret:field.selectionStart,
+    fields:keys.map(key=>({key,before:base[key],value:local[key],submitted:attempted?.values[key]})),partial:invalid.length>0};
+  },
+  restore(values,task,caret){
+   for(const [key,value] of Object.entries(values)){
+    const field=key==='cover_letter_draft'?draft:fields[key];
+    if(field.read()!==value)field.replace(value);
+   }
+   updateDraft();
+   const focus=task==='notes'?fields.notes.input:task==='draft'?draft.input:fields.next_step.input;
+   openDetailTask(task,focus,{block:'center'});
+   if(Number.isSafeInteger(caret)&&task!=='application')focus.setSelectionRange(caret,caret);
+   if(dirty)setFeedback(t('Eingaben aus diesem Tab · noch nicht gespeichert.'),'warning');
   }
  });
  return form;
@@ -2487,8 +2876,8 @@ function renderJobHeader(job){
  intro.append(identity);
  const source=el('div',undefined,'detail-source'),meta=el('div',undefined,'detail-meta');
  if(research.url?.trim()){
-  const listing=safeLink(research.url,L('Originalanzeige öffnen ↗','Open original posting ↗'));
-  if(listing.tagName!=='A')uiText(listing,L('Link zur Originalanzeige ungültig','Invalid link to original posting'));
+  const listing=safeLink(research.url,t('Originalanzeige öffnen ↗'));
+  if(listing.tagName!=='A')listing.textContent=t('Link zur Originalanzeige ungültig');
   meta.append(listing);
   source.append(meta);
  }
@@ -2500,7 +2889,7 @@ function renderJobHeader(job){
    if(availability.toLocaleLowerCase('de')==='geschlossen')value.classList.add('closed');
    status.append(value);
   }
-  status.append(el('span',checked?L('Geprüft am {0}','Checked on {0}',catalogDate(checked)):L('Prüftag offen','Review date missing')));
+  status.append(el('span',checked?t('Geprüft am ')+catalogDate(checked):t('Prüftag der Anzeige offen')));
   source.append(status);
  }
  if(source.childElementCount)intro.append(source);
@@ -2509,11 +2898,11 @@ function renderJobHeader(job){
  if(keyFacts){keyFacts.classList.add('detail-key-facts');head.append(keyFacts);}
  const deadline=CockpitPlanning.sourcedDeadline(research);
  if(deadline){
-  const link=dashboardButton(L('Bewerbungsfrist · {0}','Application deadline · {0}',catalogDate(deadline)),()=>{
+  const link=dashboardButton(t('Bewerbungsfrist · ')+catalogDate(deadline),()=>{
    if(busy)return;
    openDetailTask('sources',$('job-deadline-title'));
   });
-  link.className='detail-deadline';uiAttr(link,'title',L('Fristbeleg anzeigen','Show deadline evidence'));head.append(link);
+  link.className='detail-deadline';link.title=t('Fristbeleg anzeigen');head.append(link);
  }
  return head;
 }
@@ -2521,7 +2910,7 @@ let detailHeaderObserver;
 function renderDetail(){
  detailHeaderObserver?.disconnect();
  const job=state.jobs.find(item=>item.id===selected),area=$('detail');
- if(!job){area.replaceChildren(el('p',L('Die Stelle ist noch nicht geladen. Lade den Stand über „Heute“ neu.','Open Today to reload the saved data for this job.'),'empty'));return;}
+ if(!job){area.replaceChildren(el('p',t('Die Stelle ist noch nicht geladen. Lade den Stand über „Heute“ neu.'),'empty'));return;}
  if(detailTaskJobId!==job.id){detailTaskJobId=job.id;activeDetailTask='profile';}
  const content=el('div',undefined,'job-detail-content');
  const reading=el('div',undefined,'detail-reading');
@@ -2530,8 +2919,17 @@ function renderDetail(){
  const context=el('span',[job.research.title,job.research.employer].filter(Boolean).join(' · '),'detail-navigation-job');
  context.title=context.textContent;context.hidden=true;
  nav.append(detailBackButton(job),context);
- content.append(nav,head,renderPersonalEditor(job,reading,renderResearchDetails(job)));
+ let sectionLink;
+ if(job.local_ref){
+  sectionLink=el('a',undefined,'saved-section');
+  sectionLink.title=t('Gespeicherten Stand in neuem Tab öffnen. Offene Eingaben bleiben hier.');
+  sectionLink.target='_blank';sectionLink.rel='noopener noreferrer';
+  sectionLink.append(el('span',t('In neuem Tab öffnen')),catalogIcon('M7 3H3v10h10V9M8 8l6-6m-5 0h5v5','detail-line-icon'));
+  nav.append(sectionLink);
+ }
+ content.append(nav,head,renderPersonalEditor(job,reading,renderResearchDetails(job),sectionLink));
  area.replaceChildren(content);
+ syncSavedAddress();
  if('IntersectionObserver' in window){
   detailHeaderObserver=new IntersectionObserver(([entry])=>{
    const show=!entry.isIntersecting&&entry.boundingClientRect.height>0&&entry.boundingClientRect.top<0;
@@ -2557,17 +2955,17 @@ function proposalSignature(p){
 function renderResolutionRecovery(){
  const area=$('proposal-recovery');area.replaceChildren();
  for(const [id,attempt] of uncertainResolutions){
-  const notice=el('section',undefined,'proposal-error'),text=el('p',attempt.notice),retry=el('button',L('Gespeicherten Stand prüfen','Check saved data'));
+  const notice=el('section',undefined,'proposal-error'),text=el('p',attempt.notice),retry=el('button',t('Gespeicherten Stand prüfen'));
   text.setAttribute('role','status');retry.type='button';retry.dataset.verifyProposal=id;
   retry.addEventListener('click',async()=>{
    if(busy||!uncertainResolutions.has(id))return;
-   busy=true;retry.disabled=true;let reason=L('Der gespeicherte Stand ließ sich nicht prüfen.','Could not verify the saved data.');
+   busy=true;retry.disabled=true;let reason=t('Der gespeicherte Stand ließ sich nicht prüfen.');
    try{
     // Verification is a read, not authorization to switch workspaces. Never
     // install another file's jobs, suggestions or CSRF token, even transiently.
     const snapshot=await api('/api/state'),path=snapshot?.active_database?.path;
     if(typeof attempt.path!=='string'||!attempt.path.trim()||path!==attempt.path||state.active_database?.path!==attempt.path){
-     reason=L('Arbeitsdatei abweichend oder nicht eindeutig. Der angezeigte Stand bleibt unverändert.','The working file differs or could not be confirmed. The displayed data is unchanged.');throw Error();
+     reason=t('Arbeitsdatei abweichend oder nicht eindeutig. Der angezeigte Stand bleibt unverändert.');throw Error();
     }
     const matches=snapshot.proposals.filter(p=>p.id===id),jobs=snapshot.jobs.filter(j=>j.id===attempt.jobId);
     if(matches.length!==1||jobs.length>1)throw Error();
@@ -2578,19 +2976,30 @@ function renderResolutionRecovery(){
     // Other suggestions, routes, tokens and editor values are outside this read.
     if(job&&(!job.research||!job.personal||!Number.isInteger(job.research_version)))throw Error();
     if(!record.patch||!Array.isArray(record.sources)||proposalSignature(record)!==attempt.signature||(!job&&attempt.base>0))throw Error();
+    let update=null;
+    if(attempt.asUpdate&&record.update_id){
+     update=snapshot.proposals.find(p=>p.id===record.update_id);
+     if(!update||record.state!=='rejected'||update.original_id!==id||
+        update.job_id!==attempt.asUpdate.target_id||update.base_version!==attempt.asUpdate.version||
+        !['pending','accepted','rejected'].includes(update.state))throw Error();
+    }
     const refreshed={...state,proposals:state.proposals.map(p=>p.id===id?record:p),jobs:job?(state.jobs.some(j=>j.id===job.id)?state.jobs.map(j=>j.id===job.id?job:j):[...state.jobs,job]):state.jobs};
-    const actual={
-     accepted:L('Gespeicherter Stand: Vorschlag {0} ist übernommen.','Saved data: proposal {0} was approved.',id),
-     rejected:L('Gespeicherter Stand: Vorschlag {0} ist verworfen.','Saved data: proposal {0} was rejected.',id),
-     pending:L('Gespeicherter Stand: Vorschlag {0} ist offen.','Saved data: proposal {0} is pending.',id)
-    }[record.state];
-    const version=job?L('Aktuelle Rechercheversion: {0}.','Current research version: {0}.',job.research_version):'';
-    installState(refreshed);uncertainResolutions.delete(id);renderProposals();renderToday();if(selected&&!dirty)renderDetail();
-    const next=record.state==='pending'?L('Eine neue Entscheidung ist möglich.','You can make a new decision.'):L('Der Verlauf bleibt in der Historie sichtbar.','You can see the outcome in the history.');
-    message(CockpitLocale.join([actual,version,next,L('Keine Entscheidung erneut gesendet.','No decision was sent again.')],' '));
+    if(update){
+     const target=snapshot.jobs.find(j=>j.id===update.job_id);
+     if(!target||target.research_version<update.base_version)throw Error();
+     refreshed.proposals=[update,...refreshed.proposals.filter(p=>p.id!==update.id)];
+     refreshed.jobs=refreshed.jobs.map(j=>j.id===update.job_id?target:j);
+    }
+    const actual={accepted:t('übernommen'),rejected:t('verworfen'),pending:t('offen')}[record.state];
+    const version=job?t(' Aktuelle Rechercheversion: ')+job.research_version+'.':'';
+    installState(refreshed,undefined,{partial:true});uncertainResolutions.delete(id);renderProposals();renderToday();if(selected&&!dirty)renderDetail();
+    message(update?t('Änderung für ')+update.job_id+t(' als Vorschlag ')+update.id+t(' bestätigt. Keine Entscheidung erneut gesendet.'):
+     t`Gespeicherter Stand: Vorschlag ${id} ist ${actual}.`+version+(record.state==='pending'?t(' Eine neue Entscheidung ist möglich.'):t(' Der Verlauf bleibt in der Historie sichtbar.'))+t(' Keine Entscheidung erneut gesendet.'),'status');
     const target=$('message');target.tabIndex=-1;target.focus({preventScroll:true});revealInView(target);
-   }catch{
-    attempt.notice=L('Vorschlag {0}: Entscheidung weiterhin nicht bestätigt. {1} Keine Entscheidung erneut gesendet.','Proposal {0}: decision still unconfirmed. {1} No decision was sent again.',id,reason);
+   }catch(error){
+    if(error.fileMismatch)reason=t('Arbeitsdatei abweichend oder nicht eindeutig. Der angezeigte Stand bleibt unverändert.');
+    else if(workspace.changed)reason=workspace.warning;
+    attempt.notice=t('Vorschlag ')+id+t(': Entscheidung weiterhin nicht bestätigt. ')+reason+t(' Keine Entscheidung erneut gesendet.');
     renderResolutionRecovery();focusResolutionRecovery(id);
    }finally{busy=false;}
   });
@@ -2601,24 +3010,29 @@ function focusResolutionRecovery(id){
  const button=[...$('proposal-recovery').querySelectorAll('button')].find(b=>b.dataset.verifyProposal===String(id));
  button?.focus({preventScroll:true});revealInView(button,{block:'center'});
 }
-function orderedProposals(showHistory,query=''){
+function relatedProposals(){
+ return CockpitResearch.connections(state.jobs,state.proposals,uncertainResolutions);
+}
+function orderedProposals(showHistory,query='',related=relatedProposals()){
+ const jobs=query&&new Map(state.jobs.map(job=>[job.id,job.research]));
+ const group=p=>related.has(p.id)?0:p.state==='pending'?1:2;
  return state.proposals.filter(p=>
   (showHistory||p.state==='pending'||uncertainResolutions.has(p.id))&&
-  (!query||[p.job_id,p.id,p.rationale,...Object.values(p.patch),...Object.values(state.jobs.find(j=>j.id===p.job_id)?.research||{})].join(' ').toLocaleLowerCase('de').includes(query))
- ).sort((a,b)=>(a.state==='pending'?-1:1)-(b.state==='pending'?-1:1)||b.id-a.id);
+  (!query||[p.job_id,p.id,p.rationale,...Object.values(p.patch),...Object.values(jobs.get(p.job_id)||{})].join(' ').toLocaleLowerCase('de').includes(query))
+ ).sort((a,b)=>group(a)-group(b)||b.id-a.id);
 }
 const reviewDialog=$('proposal-review-dialog');
 let reviewSession=null;
 
 function reviewFieldCount(fields){
  const count=Object.keys(fields).length;
- return count===1?L('{0} Feld','{0} field',count):L('{0} Felder','{0} fields',count);
+ return count+(count===1?t(' Feld'):t(' Felder'));
 }
 function reviewHeaderText(text,limit){
  const chars=Array.from(text.replace(/\s+/g,' ').trim());
  return chars.length>limit?chars.slice(0,limit-1).join('').trimEnd()+'…':chars.join('');
 }
-function reviewRow(entry,className,onClick){
+function reviewRow(entry,className,onClick,connection){
  const row=el('article',undefined,className+' review-row');
  const button=el('button',undefined,'review-row-button');
  button.type='button';
@@ -2627,13 +3041,18 @@ function reviewRow(entry,className,onClick){
  const names=el('span',undefined,'review-row-names');
  names.append(el('strong',reviewHeaderText(entry.title,120),'review-row-title'));
  if(entry.employer)names.append(el('span',reviewHeaderText(entry.employer,80),'review-row-employer'));
+ if(connection){
+  const change=connection.possible?t('Möglicher Bezug zu ')+connection.id:
+   Object.keys(entry.fields).filter(key=>key!=='evidence').map(key=>labels[key]||key).slice(0,2).join(', ');
+  names.append(el('span',[change,connection.reason].filter(Boolean).join(' · '),'review-connection'));
+ }
  const summary=el('span',undefined,'review-row-summary');
- summary.append(el('span',CockpitLocale.join([entry.kind,reviewFieldCount(entry.fields)])));
+ summary.append(el('span',[entry.kind,reviewFieldCount(entry.fields)].join(' · ')));
  const badge=el('span',entry.badge||entry.status,'review-row-badge');
  badge.hidden=!badge.textContent;
  if(entry.badge)badge.classList.add('review-warning');
  summary.append(badge);
- button.append(names,summary,el('span',L('Details','Details'),'review-row-open'));
+ button.append(names,summary,el('span',t('Details'),'review-row-open'));
  button.addEventListener('click',()=>onClick(button));
  row.append(button);
  return row;
@@ -2641,12 +3060,9 @@ function reviewRow(entry,className,onClick){
 function reviewWarnings(entry){
  const group=el('section',undefined,'review-notices');
  const warnings=[...entry.warnings];
- for(const match of entry.duplicateMatches||[]){
-  warnings.push(L('{0} · {1} · {2} ({3})','{0} · {1} · {2} ({3})',match.employer,match.title,match.id,CockpitLocale.join(match.reasons.map(serverMessage),', ')));
- }
  group.hidden=!warnings.length;
  if(warnings.length){
-  group.append(el('h3',entry.badge||L('Hinweise','Notices')));
+  group.append(el('h3',entry.badge||t('Hinweise')));
   const list=el('ul');
   for(const warning of warnings)list.append(el('li',warning));
   group.append(list);
@@ -2659,7 +3075,7 @@ function reviewWarnings(entry){
  return {group,failure};
 }
 function reviewFieldValue(key,value){
- if(!value?.trim())return el('p',L('Feld wird geleert','Field will be cleared'),'muted');
+ if(!value?.trim())return el('p',t('Feld wird geleert'),'muted');
  if(key==='url'||key.endsWith('_url'))return safeLink(value,value);
  return el('p',value);
 }
@@ -2672,9 +3088,9 @@ function renderReviewFields(entry,title,employer){
  const fields=Object.entries(entry.fields).filter(([key,{incoming}])=>
   !entry.fresh||Boolean(incoming?.trim()&&(key!=='title'||incoming!==title)&&(key!=='employer'||incoming!==employer)));
  if(!fields.length&&entry.fresh)return null;
- section.append(el('h3',entry.fresh?detailTaskLabels.profile:entry.history?L('Eingereichte Felder','Submitted fields'):L('Rechercheänderungen','Research changes')));
+ section.append(el('h3',entry.fresh?t('Stellenprofil'):entry.history?t('Eingereichte Felder'):t('Rechercheänderungen')));
  if(!fields.length){
-  section.append(el('p',L('Keine Feldänderungen im aktuellen Stand sichtbar.','No field changes are visible in the current data.'),'muted'));
+  section.append(el('p',t('Keine Feldänderungen im aktuellen Stand sichtbar.'),'muted'));
   return section;
  }
  const definition=el('dl',undefined,entry.fresh?'review-profile':'review-changes');
@@ -2683,11 +3099,15 @@ function renderReviewFields(entry,title,employer){
   const row=el('div',undefined,'review-field'),value=el('dd');
   if(entry.fresh&&longProfileField(key,incoming))row.classList.add('review-long-field');
   row.append(el('dt',labels[key]||key));
-  if(!entry.fresh&&!entry.history&&current?.trim()&&current!==incoming){
+  if(!entry.fresh&&current!==incoming&&(entry.history?current!==undefined:current?.trim())){
    value.className='review-change-pair';
    const old=el('div',undefined,'review-change-old'),next=el('div',undefined,'review-change-new');
-   old.append(el('strong',L('Gespeichert','Saved')),reviewFieldValue(key,current));
-   next.append(el('strong',L('Vorgeschlagen','Proposed')),reviewFieldValue(key,incoming));
+   const addition=key==='evidence'&&current&&incoming?.startsWith(current+'\n\n');
+   old.append(el('strong',entry.history?t('Davor'):t('Gespeichert')),
+    addition?researchViews.value(key,current):current?.trim()?reviewFieldValue(key,current):el('p',t('Keine Angabe'),'muted'));
+   next.append(el('strong',addition?t('Ergänzung zum bisherigen Beleg'):entry.history?t('Übernommen'):t('Vorgeschlagen')),
+    addition?reviewFieldValue(key,incoming.slice(current.length+2)):
+     entry.history&&!incoming?.trim()?el('p',t('Geleert'),'muted'):reviewFieldValue(key,incoming));
    value.append(old,next);
   }else value.append(reviewFieldValue(key,incoming));
   row.append(value);
@@ -2698,24 +3118,126 @@ function renderReviewFields(entry,title,employer){
 }
 function renderReviewSources(entry){
  const section=el('section',undefined,'review-sources');
- section.append(el('h3',L('Quellen laut Vorschlag','Sources in the proposal')));
+ section.append(el('h3',t('Quellen laut Vorschlag')));
  if(!entry.sources.length){
-  section.append(el('p',L('Für diesen Vorschlag sind keine Quellen gespeichert.','No sources were saved for this proposal.'),'muted'));
+  section.append(el('p',t('Für diesen Vorschlag sind keine Quellen gespeichert.'),'muted'));
   return section;
  }
  const list=el('ul');
  for(const source of entry.sources){
   const item=el('li');
-  item.append(safeLink(source.url,source.url),el('p',L('Angegebener Prüftag: {0}','Reported review date: {0}',source.checked_at),'muted'),el('p',source.note));
+  item.append(safeLink(source.url,source.url),el('p',t('Angegebener Prüftag: ')+source.checked_at,'muted'),el('p',source.note));
   list.append(item);
  }
  section.append(list);
  return section;
 }
+function renderDuplicateComparisons(entry,content){
+ let compared=0;
+ for(const match of entry.duplicateMatches||[]){
+  const job=state.jobs.find(row=>row.id===match.id);
+  if(!job||match.research_version!==undefined&&match.research_version!==job.research_version){
+   content.append(el('p',t('Der aktuelle Stand von ')+match.id+t(' fehlt. Bitte den Arbeitsstand aktualisieren.'),'muted'));
+   continue;
+  }
+  const heading=(entry.fresh?t('Neue Stelle'):t('Nach Änderung'))+' · '+entry.reference[0];
+  const panel=researchViews.identity({job,match,candidate:entry.candidate,heading,open:compared++===0});
+  const body=panel.querySelector('.identity-body');
+  if(entry.fresh&&entry.proposal&&!entry.blocked&&!uncertainResolutions.has(entry.proposal.id)&&match.update_fields?.length){
+   const pending=state.proposals.find(p=>p.job_id===job.id&&p.state==='pending');
+   if(pending)body.prepend(el('p',t('Für diese Stelle ist bereits Vorschlag ')+pending.id+t(' offen. Prüfe ihn zuerst.'),'muted'));
+   else if(entry.proposal.update_available_on){
+    const date=catalogDate(entry.proposal.update_available_on);
+    body.querySelector('.protected-work').after(el('p',
+     t`In ${language.timeZone} liegt der Prüftag noch in der Zukunft. Lade ab ${date} neu, um die Änderung vorzubereiten. Die Neuanlage bleibt offen.`,'muted'));
+   }
+   else{
+    const choose=dashboardButton(t('Dieselbe Stelle · Änderung vorbereiten'),()=>pickUpdateFields(entry,job,match),'prepare-update');
+    choose.setAttribute('aria-label',t('Änderung für ')+job.id+t(' vorbereiten'));
+    body.querySelector('.protected-work').after(choose);
+   }
+  }
+  content.append(panel);
+ }
+ return compared;
+}
+function returnToDuplicate(){
+ const id=reviewSession.picking;
+ renderReviewDialog();
+ const panel=[...$('review-content').querySelectorAll('[data-match-id]')].find(item=>item.dataset.matchId===id);
+ if(panel)panel.open=true;
+ focusFinderTarget(panel?.querySelector('.prepare-update')||$('review-title'));
+}
+function pickUpdateFields(entry,job,match){
+ if(busy||!reviewSession)return;
+ reviewSession.picking=job.id;
+ const proposal=entry.proposal,content=$('review-content');
+ $('review-steps').hidden=true;
+ $('review-position').textContent=t('Änderung für ')+job.id+t(' vorbereiten');
+ $('review-title').textContent=reviewHeaderText(job.research.title,85);
+ $('review-employer').textContent=reviewHeaderText(job.research.employer,80);
+ const cancel=dashboardButton(t('Zurück'),returnToDuplicate);
+ const stage=dashboardButton(t('Änderung vormerken'),submit,'primary');
+ const feedback=el('p',undefined,'proposal-error review-failure');
+ feedback.tabIndex=-1;feedback.hidden=true;feedback.setAttribute('role','alert');
+ const checked=()=>[...content.querySelectorAll('input:checked')].map(input=>input.value);
+ const panel=researchViews.identity({job,match,candidate:entry.candidate,heading:t('Aus ')+proposal.job_id,
+  select:()=>{stage.disabled=!checked().length;}});
+ const info=el('section',undefined,'update-effect');
+ for(const warning of CockpitResearch.earlierChecks(job.research,proposal.patch,proposal.sources)){
+  info.append(el('p',warning,'earlier-check'));
+ }
+ info.append(el('h3',t('Welche Angaben gehören zu dieser Stelle?')),
+  el('p',t('Du verwirfst die Neuanlage ')+proposal.job_id+t(' und merkst die gewählten Angaben mit ihren Quellen für ')+job.id+t(' vor. Erst nach deiner nächsten Prüfung ändert sich die Stelle.')),
+  el('p',t('Titel, Unternehmen, Anzeigenlink und Aufnahmedatum bleiben erhalten.')+
+   (job.research.checked_on?t(' Bei neuen Konditionen wandert der bisherige allgemeine Prüftag in die Belege.'):'')));
+ content.replaceChildren(feedback,info,panel,renderReviewSources(entry));
+ $('review-actions').replaceChildren(cancel,stage);
+ stage.disabled=true;
+ $('review-title').focus({preventScroll:true});content.scrollTop=0;
+ async function submit(){
+  if(busy||stage.disabled||!stage.isConnected||!mayLeave())return;
+  const body={id:proposal.id,new_id:proposal.job_id,target_id:job.id,version:job.research_version,fields:checked()};
+  if(!body.fields.length)return;
+  const controls=[...reviewDialog.querySelectorAll('button,input')].map(control=>[control,control.disabled]);
+  controls.forEach(([control])=>{control.disabled=true;});
+  busy=true;
+  let replacement,posted=false;
+  try{
+   const receipt=await api('/api/proposal-as-update',body);
+   posted=true;
+   if(receipt?.original_id!==proposal.id||!knownVersion(receipt.proposal_id)||receipt.proposal_id<=proposal.id||
+      receipt.state!=='pending'||receipt.job_id!==job.id||receipt.base_version!==job.research_version)throw Error(t('Bestätigung unvollständig.'));
+   const snapshot=await api('/api/state');
+   const old=snapshot.proposals.find(p=>p.id===proposal.id);
+   const next=snapshot.proposals.find(p=>p.id===receipt.proposal_id);
+   if(!next||old?.state!=='rejected'||old.update_id!==next.id||next.original_id!==proposal.id||
+      next.job_id!==job.id||next.base_version!==body.version)throw Error(t('Zuordnung nicht bestätigt.'));
+   installState(snapshot);
+   closeProposalReview({restore:false});
+   replacement=next;
+   message(t('Vorschlag ')+next.id+t(' für ')+job.id+t(' vorgemerkt. Die Neuanlage wurde verworfen.'),'status');
+  }catch(error){
+   if(!posted&&definiteWriteRejection(error))showReviewFailure(feedback,error.message);
+   else{
+    uncertainResolutions.set(proposal.id,{jobId:proposal.job_id,base:0,signature:proposalSignature(proposal),
+     path:state.active_database?.path,asUpdate:body,
+     notice:t('Änderung für ')+job.id+t(' nicht bestätigt. Bitte erst die Zuordnung von Vorschlag ')+proposal.id+t(' prüfen.')});
+    closeProposalReview({restore:false});renderProposals();renderToday();focusResolutionRecovery(proposal.id);
+   }
+  }finally{
+   controls.forEach(([control,disabled])=>{control.disabled=disabled;});
+   busy=false;
+  }
+  if(replacement)openProposalReview([replacement],0,queueReviewEntry,t('Vorgemerkte Änderung'),
+   proposalQueueRow(replacement.id)?.querySelector('button')||$('proposal-search'));
+ }
+}
 function renderReviewDialog(){
  const {items,index,describe,label}=reviewSession,entry=describe(items[index]);
+ reviewSession.picking=false;
  const title=reviewHeaderText(entry.title,85),employer=reviewHeaderText(entry.employer||'',80);
- uiText($('review-position'),L('{0} · {1} von {2} · {3}','{0} · {1} of {2} · {3}',label,index+1,items.length,entry.kind));
+ $('review-position').textContent=label+' · '+(index+1)+t(' von ')+items.length+' · '+entry.kind;
  $('review-title').textContent=title;
  $('review-employer').textContent=employer;
  $('review-previous').disabled=index===0;
@@ -2723,20 +3245,28 @@ function renderReviewDialog(){
  const content=$('review-content'),actions=$('review-actions');
  const {group,failure}=reviewWarnings(entry);
  content.replaceChildren(group);
- if(entry.history&&entry.status)content.append(el('p',L('{0} · kein damaliger Vorher-Snapshot','{0} · no snapshot of the earlier version',entry.status),'muted review-history'));
+ if(entry.history&&entry.status){
+  const proposal=entry.proposal;
+  const stamp=CockpitResearch.when(proposal.resolved_at);
+  const notice=[entry.status,stamp?stamp+t(' Uhr'):'',proposal.base_version&&!proposal.before?t('Frühere Werte sind nicht dokumentiert.'):''];
+  content.append(el('p',notice.filter(Boolean).join(' · '),'muted review-history'));
+ }
+ if(entry.proposal?.original_id)content.append(el('p',t('Aus der vorgeschlagenen Neuanlage Nr. ')+entry.proposal.original_id+t(' für ')+entry.proposal.job_id+t(' vorgemerkt.'),'review-lineage'));
  if(title!==entry.title&&!Object.hasOwn(entry.fields,'title'))content.append(el('p',entry.title,'review-full-identity'));
  if(entry.employer&&employer!==entry.employer&&!Object.hasOwn(entry.fields,'employer')){
   content.append(el('p',entry.employer,'review-full-identity'));
  }
- const fields=renderReviewFields(entry,title,employer);
+ if(!entry.fresh&&!entry.history&&entry.job)content.append(researchViews.protectedWork(entry.job));
+ const compared=renderDuplicateComparisons(entry,content);
+ const fields=compared&&entry.fresh?null:renderReviewFields(entry,title,employer);
  if(fields)content.append(fields);
  content.append(renderReviewSources(entry));
  if(entry.rationale){
   const rationale=el('section',undefined,'review-rationale');
-  rationale.append(el('h3',L('Begründung','Rationale')),el('p',entry.rationale));
+  rationale.append(el('h3',t('Begründung')),el('p',entry.rationale));
   content.append(rationale);
  }
- content.append(el('p',CockpitLocale.join(entry.reference),'muted review-reference'));
+ content.append(el('p',entry.reference.join(' · '),'muted review-reference'));
  actions.replaceChildren();
  actions.hidden=!entry.proposal||entry.history||uncertainResolutions.has(entry.proposal.id);
  $('review-steps').hidden=items.length===1;
@@ -2771,7 +3301,12 @@ function stepProposalReview(offset){
  focus.focus({preventScroll:true});
 }
 $('review-close').addEventListener('click',()=>{if(!busy)closeProposalReview();});
-reviewDialog.addEventListener('cancel',event=>{event.preventDefault();if(!busy)closeProposalReview();});
+reviewDialog.addEventListener('cancel',event=>{
+ event.preventDefault();
+ if(busy)return;
+ if(reviewSession?.picking)return returnToDuplicate();
+ closeProposalReview();
+});
 $('review-previous').addEventListener('click',()=>stepProposalReview(-1));
 $('review-next').addEventListener('click',()=>stepProposalReview(1));
 
@@ -2782,37 +3317,52 @@ function queueReviewEntry(proposal){
  const blocked=typeof proposal.review_block_reason==='string'?proposal.review_block_reason.trim():'';
  const duplicates=!history?proposal.duplicates||[]:[];
  const warnings=[];
- if(uncertain)warnings.push(L('Entscheidung unbestätigt. Prüfe den gespeicherten Stand in der Vorschlagsliste.','Decision unconfirmed. Check the saved data from the proposal list.'));
- if(blocked&&!history)warnings.push(serverMessage(blocked));
- if(duplicates.length)warnings.push(L('Mögliche Dublette. Prüfe die vorhandene Stelle vor einer getrennten Übernahme.','Possible duplicate. Review the existing job before approving this proposal separately.'));
- const fields=Object.fromEntries(Object.entries(proposal.patch).map(([key,incoming])=>[key,{current:current[key],incoming}]));
- const reference=[proposal.job_id,L('Vorschlag {0}','Proposal {0}',proposal.id),L('Basisversion {0}','Base version {0}',proposal.base_version)];
- if(!history&&job)reference.push(L('Aktuelle Rechercheversion {0}','Current research version {0}',job.research_version));
+ if(uncertain)warnings.push(t('Entscheidung unbestätigt. Prüfe den gespeicherten Stand in der Vorschlagsliste.'));
+ if(blocked&&!history)warnings.push(language.diagnostic(blocked));
+ if(duplicates.length)warnings.push(!proposal.base_version?t('Ist das dieselbe Stelle? Vergleiche die Konditionen und die Quellen.'):
+  t('Die Änderung für ')+proposal.job_id+t(' ähnelt einer anderen Stelle. Prüfe die Zuordnung.'));
+ for(const match of duplicates){
+  if(match.reasons.length)warnings.push(match.id+' · '+match.reasons.map(reason=>t(reason)).join(', '));
+ }
+ const prior=history?proposal.before||{}:current;
+ const checks=!history&&!blocked&&proposal.base_version?CockpitResearch.earlierChecks(current,proposal.patch,proposal.sources):[];
+ warnings.push(...checks);
+ const fields=Object.fromEntries(Object.entries(proposal.patch).map(([key,incoming])=>[key,{current:prior[key],incoming}]));
+ const reference=[proposal.job_id,t('Vorschlag ')+proposal.id,t('Basisversion ')+proposal.base_version];
+ if(!history&&job)reference.push(t('Aktuelle Rechercheversion ')+job.research_version);
  return {
-  proposal,fields,reference,history,warnings,blocked,duplicateMatches:duplicates,
-  kind:proposal.base_version===0?L('Neue Stelle','New job'):L('Änderung','Change'),
+  proposal,fields,reference,history,warnings,blocked,duplicateMatches:duplicates,job,
+  candidate:{...current,...proposal.patch},
+  kind:proposal.base_version===0?t('Neue Stelle'):t('Änderung'),
   fresh:proposal.base_version===0&&(!job||history),
   title:proposal.patch.title||current.title||proposal.job_id,
   employer:proposal.patch.employer??current.employer,
   sources:proposal.sources,rationale:proposal.rationale,
-  status:history&&!uncertain?(proposal.state==='accepted'?L('Übernommen','Approved'):L('Verworfen','Rejected')):'',
-  badge:uncertain?L('Unbestätigt','Unconfirmed'):blocked&&!history?L('Konflikt','Conflict'):duplicates.length?L('Mögliche Dublette','Possible duplicate'):''
+  status:history&&!uncertain?(proposal.state==='accepted'?t('Übernommen'):proposal.update_id?t('Als Änderung vorgemerkt · Nr. ')+proposal.update_id:t('Verworfen')):'',
+  badge:uncertain?t('Unbestätigt'):blocked&&!history?t('Konflikt'):duplicates.length?t('Mögliche Dublette'):checks.length?t('Prüftage vergleichen'):''
  };
 }
 function mountProposalDecisions(entry,actions,warnings,failure){
  const proposal=entry.proposal;
- let confirmedDuplicates=[];
- const acceptButton=el('button',L('Recherche übernehmen','Approve research'),'primary'),rejectButton=el('button',L('Verwerfen','Reject'));
+ // A server-side version check covers every comparison actually shown.
+ let matches=entry.duplicateMatches.every(match=>knownVersion(match.research_version)&&
+  state.jobs.some(job=>job.id===match.id&&job.research_version===match.research_version))?entry.duplicateMatches:[];
+ const acceptButton=el('button',t('Recherche übernehmen'),'primary'),rejectButton=el('button',t('Verwerfen'));
  acceptButton.type=rejectButton.type='button';
  acceptButton.disabled=Boolean(entry.blocked);
+ const separate=entry.fresh?t('Als eigene Stelle anlegen'):t('Änderung für ')+proposal.job_id+t(' übernehmen');
+ if(matches.length){
+  acceptButton.textContent=separate;
+  if(entry.fresh)acceptButton.classList.remove('primary');
+ }
  actions.append(rejectButton,acceptButton);
  for(const [accept,button] of [[true,acceptButton],[false,rejectButton]]){
   button.addEventListener('click',async()=>{
    if(button.disabled||busy||uncertainResolutions.has(proposal.id)||!button.isConnected||!mayLeave())return;
-   const confirmation=confirmedDuplicates.length
-    ?L('Trotz Dublettenwarnung bewusst separat übernehmen? Bestehende Einträge und persönliche Felder bleiben unverändert.','Approve this proposal separately despite the duplicate warning? The approval applies to the proposed research fields only.')
-    :L('Nur diese Rechercheänderungen übernehmen? Persönliche Felder bleiben unverändert.','Approve the proposed changes to the research fields?');
-   if(accept&&!window.confirm(String(confirmation)))return;
+   const effect=entry.fresh?
+    t('Die neue Stelle ')+proposal.job_id+(matches.length?t(' trotz möglicher Dublette separat'):'')+t(' anlegen? Die bestehenden Stellen bleiben unverändert.'):
+    t('Die angezeigten Rechercheänderungen für ')+proposal.job_id+t(' übernehmen? Persönliche Angaben und andere Stellen bleiben unverändert.');
+   if(accept&&!window.confirm(effect))return;
    const controls=Array.from(reviewDialog.querySelectorAll('button'),control=>[control,control.disabled]);
    busy=true;
    for(const [control] of controls)control.disabled=true;
@@ -2820,40 +3370,48 @@ function mountProposalDecisions(entry,actions,warnings,failure){
    warnings.hidden=!warnings.querySelector('h3');
    try{
     const expected=accept?'accepted':'rejected';
-    const receipt=await api('/api/resolve',{id:proposal.id,accept,confirmed_duplicates:confirmedDuplicates});
-    if(receipt?.state!==expected)throw newUiError(L('Unklare Bestätigung','The confirmation is unclear.'));
+    const receipt=await api('/api/resolve',{id:proposal.id,accept,confirmed_duplicates:matches.map(m=>m.id),
+     confirmed_versions:comparisonVersions(matches)});
+    if(!CockpitResearch.receiptMatches(proposal,accept,receipt))throw Error(t('Unklare Bestätigung'));
     dirty=false;
     proposal.state=expected;
     closeProposalReview({restore:false});
     try{
-     await load();
+     await reloadAfterWrite(accept?proposal.job_id:null,receipt);
      if(selected)renderDetail();
      proposalQueueFocus();
-     message(accept?L('Recherchevorschlag übernommen. Quellen nicht automatisch verifiziert.','Research proposal approved. Sources were not verified automatically.'):L('Vorschlag verworfen; bestehende Daten unverändert.','Proposal rejected. Existing data is unchanged.'));
+     message(accept?t('Recherchevorschlag übernommen. Quellen nicht automatisch verifiziert.'):t('Vorschlag verworfen. Bestehende Daten unverändert.'),'status');
     }catch(error){
      renderProposals();
      proposalQueueFocus();
-     const outcome=accept?L('Vorschlag {0} wurde übernommen.','Proposal {0} was approved.',proposal.id):L('Vorschlag {0} wurde verworfen.','Proposal {0} was rejected.',proposal.id);
-     message(L('{0} Nur die Liste konnte nicht aktualisiert werden. Über „Heute“ neu laden: {1}','{0} The list could not be updated. Reload it from Today. {1}',outcome,localizedError(error)));
+     message(t`Vorschlag ${proposal.id} wurde ${accept?t('übernommen'):t('verworfen')}. Nur die Liste konnte nicht aktualisiert werden. Über „Heute“ neu laden: ${error.message}`);
     }
    }catch(error){
     const definite=error.beforeWrite===true||([400,409].includes(error.status)&&typeof error.details?.error==='string');
     if(!definite){
+     message('');
      uncertainResolutions.set(proposal.id,{jobId:proposal.job_id,base:proposal.base_version,signature:proposalSignature(proposal),path:state.active_database?.path,
-      notice:L('Vorschlag {0} ({1}): {2} nicht bestätigt. Die Entscheidung kann bereits gespeichert sein. Prüfe den gespeicherten Stand, bevor du erneut entscheidest.','Proposal {0} ({1}): {2} unconfirmed. The decision may already be saved. Check the saved data before deciding again.',proposal.id,proposal.job_id,accept?L('Übernahme','approval'):L('Verwerfen','rejection'))});
+      notice:t`Vorschlag ${proposal.id} (${proposal.job_id}): ${accept?t('Übernahme'):t('Verwerfen')} nicht bestätigt. Die Entscheidung kann bereits gespeichert sein. Prüfe den gespeicherten Stand, bevor du erneut entscheidest.`});
      closeProposalReview({restore:false});
      renderProposals();renderToday();focusResolutionRecovery(proposal.id);
     }else if(error.status===409&&Array.isArray(error.details?.duplicates)){
-     confirmedDuplicates=error.details.duplicates.map(match=>match.id);
-     proposal.duplicates=error.details.duplicates;
+     const fresh=error.details.duplicates;
+     if(fresh.some(m=>knownVersion(m.research_version))){
+      try{
+       await load();
+       refreshOpenReview(proposal.id);
+      }catch{showReviewFailure(failure,t('Dublettenstand hat sich geändert. Bitte den Arbeitsstand aktualisieren und erneut prüfen.'));}
+      return;
+     }
+     matches=fresh;proposal.duplicates=fresh;
      const notice=reviewWarnings(queueReviewEntry(proposal)).group;
      warnings.replaceChildren(...[...notice.children].slice(0,-1),failure);
      const rowBadge=proposalQueueRow(proposal.id)?.querySelector('.review-row-badge');
-     if(rowBadge){rowBadge.hidden=false;uiText(rowBadge,L('Mögliche Dublette','Possible duplicate'));rowBadge.classList.add('review-warning');}
-     uiText(acceptButton,L('Trotz Warnung separat übernehmen','Approve separately despite warning'));
-     showReviewFailure(failure,L('Mögliche Dublette. Noch nicht übernommen.','Possible duplicate. Approval pending.'));
+     if(rowBadge){rowBadge.hidden=false;rowBadge.textContent=t('Mögliche Dublette');rowBadge.classList.add('review-warning');}
+     acceptButton.textContent=separate;
+     showReviewFailure(failure,t('Mögliche Dublette. Noch nicht übernommen.'));
     }else{
-     showReviewFailure(failure,localizedError(error));
+     showReviewFailure(failure,error.message);
     }
    }finally{
     busy=false;
@@ -2862,8 +3420,34 @@ function mountProposalDecisions(entry,actions,warnings,failure){
   });
  }
 }
+function comparisonVersions(matches){
+ if(matches.length&&matches.every(match=>knownVersion(match.research_version)))
+  return Object.fromEntries(matches.map(match=>[match.id,match.research_version]));
+}
+function matchingJob(match){
+ return state.jobs.find(job=>job.id===match.id&&
+  (match.research_version===undefined||job.research_version===match.research_version));
+}
+async function verifiedMatches(matches){
+ if(matches.some(match=>!matchingJob(match)&&knownVersion(match.research_version))){
+  try{await load();}catch{return [];}
+ }
+ return matches.every(match=>matchingJob(match)||match.research_version===undefined)?matches:[];
+}
+function refreshOpenReview(id){
+ const current=state.proposals.find(p=>p.id===id);
+ if(!current||current.state!=='pending'){
+  closeProposalReview({restore:false});proposalQueueFocus();
+  message(t('Der Vorschlag ist nicht mehr offen. Der aktuelle Stand wurde geladen.'));return;
+ }
+ reviewSession={items:[current],index:0,describe:queueReviewEntry,label:t('Erneut prüfen'),
+  origin:proposalQueueRow(id)?.querySelector('button')};
+ renderReviewDialog();
+ showReviewFailure($('review-content').querySelector('.review-failure'),
+  t('Dublettenstand hat sich geändert. Vergleiche die Stellen erneut. Noch nicht übernommen.'));
+}
 function showReviewFailure(failure,text){
- uiText(failure,text);
+ failure.textContent=text;
  failure.parentElement.hidden=false;
  failure.hidden=false;
  failure.focus({preventScroll:true});
@@ -2883,62 +3467,111 @@ function renderProposals(){
  const area=$('proposal-list');
  area.replaceChildren();
  const {pending,completed,unclear}=resolutionCounts(),badge=$('pending-count');
- const openCount=L('{0} offen','{0} pending',pending),unclearCount=L('{0} ungeklärt','{0} unconfirmed',unclear);
- const counts=[openCount];
- if(completed)counts.push(L('{0} abgeschlossen','{0} completed',completed));
- if(unclear)counts.push(unclearCount);
+ const counts=[pending+t(' offen')];
+ if(completed)counts.push(completed+t(' abgeschlossen'));
+ if(unclear)counts.push(unclear+t(' ungeklärt'));
  badge.hidden=!pending&&!unclear;
- uiText(badge,unclear?CockpitLocale.join([pending?openCount:'',unclearCount]):pending);
+ badge.textContent=unclear?(pending?pending+t(' offen · '):'')+unclear+t(' ungeklärt'):String(pending);
  const showHistory=$('show-proposal-history').checked,searchable=!!(pending||unclear||(completed&&showHistory));
  const query=searchable?$('proposal-search').value.trim().toLocaleLowerCase('de'):'';
- const sorted=orderedProposals(showHistory,query),visible=Math.min(proposalLimit,sorted.length),paginated=visible<sorted.length;
+ const related=relatedProposals();
+ const sorted=orderedProposals(showHistory,query,related),visible=Math.min(proposalLimit,sorted.length),paginated=visible<sorted.length;
+ const relevant=sorted.filter(p=>related.has(p.id)).length;
+ $('proposal-order').textContent=relevant?t('Zuerst Vorschläge zu Stellen mit eigenen Angaben oder Markierung (')+relevant+')':'';
  $('proposal-toolbar').hidden=!searchable&&!completed;
  $('proposal-search-field').hidden=!searchable;
  $('proposal-history-field').hidden=!completed;
- uiText($('proposal-count'),CockpitLocale.join(counts));
+ $('proposal-count').textContent=counts.join(' · ');
  $('proposal-visible').hidden=!query&&!paginated;
- uiText($('proposal-visible'),query?L('{0} von {1} Treffern sichtbar','Showing {0} of {1} matches',visible,sorted.length):L('{0} von {1} Vorschlägen sichtbar','Showing {0} of {1} proposals',visible,sorted.length));
+ $('proposal-visible').textContent=t`${visible} von ${sorted.length} ${query?t('Treffern'):t('Vorschlägen')} sichtbar`;
  $('proposal-more').hidden=!paginated;
  $('proposal-less').hidden=!searchable||proposalLimit<=5;
  $('proposal-pagination').hidden=$('proposal-more').hidden&&$('proposal-less').hidden;
  if(!sorted.length){
   const empty=el('section',undefined,'tool-empty');
-  let title=L('Keine offenen Vorschläge','No pending proposals'),hint='';
-  if(query){title=L('Keine Treffer','No matches');hint=L('Ändere oder leere die Suche.','Change or clear the search.');}
-  else if(!completed&&!unclear){title=L('Noch keine Vorschläge','No proposals yet');hint=L('Importiere eine CSV- oder JSON-Datei, um die Recherche zu prüfen.','Import a CSV or JSON file to review the research.');}
+  let title=t('Keine offenen Vorschläge'),hint='';
+  if(query){title=t('Keine Treffer');hint=t('Ändere oder leere die Suche.');}
+  else if(!completed&&!unclear){title=t('Noch keine Vorschläge');hint=t('Importiere eine CSV- oder JSON-Datei, um die Recherche zu prüfen.');}
   empty.append(el('h3',title));
   if(hint)empty.append(el('p',hint));
   area.append(empty);
  }
  for(const [index,proposal] of sorted.slice(0,proposalLimit).entries()){
-  const row=reviewRow(queueReviewEntry(proposal),'proposal-card',origin=>openProposalReview(sorted,index,queueReviewEntry,L('Vorschlagsliste','Proposal list'),origin));
+  const row=reviewRow(queueReviewEntry(proposal),'proposal-card',origin=>
+   openProposalReview(sorted,index,queueReviewEntry,t('Vorschlagsliste'),origin),related.get(proposal.id));
   row.dataset.proposalId=proposal.id;
   area.append(row);
  }
 }
-async function switchView(view,{preserveMessage=false,refresh=false,todayReturn,enterList=false}={}){
+async function switchView(view,{preserveMessage=false,refresh=false,todayReturn,enterList=false,collectionAddress}={}){
  if(busy||!mayLeave())return;
  const changingView=$(view+'-view').hidden;
  if(changingView&&view!=='jobs')rememberCollectionScroll();
  if(refresh||view==='today'||view==='overview'){
-  const origin=isSidebarMenuOpen()?document.activeElement:null;
+  const origin=sidebarNav.contains(document.activeElement)?document.activeElement:null;
   const controls=[...document.querySelectorAll('input,textarea,select,button')].map(control=>[control,control.disabled]);
-  let failed=false;
   busy=true;controls.forEach(([control])=>{control.disabled=true;});
-  try{await load(todayReturn);}catch(error){failed=true;message(L('Ansicht konnte nicht aktualisiert werden. Eingaben bleiben erhalten: {0}', 'Could not refresh the view. Your entries are still here: {0}',localizedError(error)));return;}
+  try{await load(todayReturn);}catch(error){message(t('Ansicht konnte nicht aktualisiert werden. Eingaben bleiben erhalten: ')+error.message);return;}
   finally{
    busy=false;controls.forEach(([control,disabled])=>{control.disabled=disabled;});
-   if(failed&&document.activeElement===document.body&&sidebarNav.contains(origin)&&isSidebarMenuOpen())origin.focus({preventScroll:true});
+   if(origin&&document.activeElement===document.body)origin.focus({preventScroll:true});
   }
  }
  if(enterList){detailOrigin=null;collectionDetailOpen=false;comparisonOpen=false;renderComparison();}
+ if(collectionAddress!==undefined){
+  reviewRoute=isReviewRoute(collectionAddress)?collectionAddress:'';
+  refreshListQuery();
+ }
  if(changingView&&view!=='jobs'){clearSelectionConfirmation();detailTaskJobId=null;}
+ if(changingView&&view==='proposals')renderProposals();
+ if(view!=='new'&&tableQueue){endTable();resetManualForm();}
  dirty=false;if(selected)renderDetail();if(view==='snippets')restoreSnippetEditor();
  for(const name of ['today','jobs','proposals','new','backup','snippets','overview']){$(name+'-view').hidden=name!==view;$(name+'-tab').setAttribute('aria-pressed',String(name===view));}
+ syncCollectionAddress();
  if(!preserveMessage)message('');
  if(changingView)restoreDocumentScroll(enterList?collectionScrollTop:0);
  finishMobileNavigation(view);
  return true;
+}
+// Keep ordinary navigation out of browser history. In a tab opened with
+// a local link the address follows the saved section until we leave it.
+function syncSavedAddress(){
+ if(document.body.dataset.startup||!location.hash.startsWith('#job/'))return;
+ const link=$('detail').querySelector('.saved-section');
+ const address=!$('jobs-view').hidden&&!$('detail').hidden&&link?.hash
+  ? link.hash : !$('jobs-view').hidden&&reviewRoute?reviewRoute:location.pathname+location.search;
+ if(address!==location.hash)history.replaceState(history.state,'',address);
+}
+async function openSavedAddress(hash){
+ const parts=/^#job\/([a-f0-9]{32})\/([a-z]+)$/.exec(hash);
+ const found=parts&&Object.hasOwn(detailTaskLabels,parts[2])?state.jobs.filter(job=>job.local_ref===parts[1]):[];
+ if(found.length!==1||workspace?.changed){
+  syncSavedAddress();
+  message(t('Dieser lokale Link passt zu keiner eindeutigen Stelle in dieser Arbeitsdatei. Prüfe Datei und Server unter „Datensicherung“.'));
+  return;
+ }
+ const [job]=found;
+ if(!await openFinderJob(job.id)){syncSavedAddress();return;}
+ const link=$('detail').querySelector('.saved-section');
+ if(!link){syncSavedAddress();return;}
+ const task=parts[2];
+ const target=task==='notes'?$('personal-notes'):task==='draft'?$('personal-cover_letter_draft'):undefined;
+ openDetailTask(task,target,{block:target?'center':'nearest'});
+ history.replaceState(history.state,'',link.hash);
+}
+async function openCollectionAddress(){
+ if(document.body.dataset.startup)return;
+ const hash=window.location.hash,catalog=hash===collectionHash||isReviewRoute(hash);
+ if(busy){syncCollectionAddress();return;}
+ if(hash.startsWith('#job/')){await openSavedAddress(hash);return;}
+ if($('jobs-view').hidden){
+  if(catalog&&!await switchView('jobs',{enterList:true,collectionAddress:hash}))syncCollectionAddress();
+  return;
+ }
+ if(!catalog&&!reviewRoute)return;
+ reviewRoute=isReviewRoute(hash)?hash:'';
+ if(catalog){detailOrigin=null;collectionDetailOpen=false;comparisonOpen=false;}
+ refreshListQuery();
 }
 function focusFinderTarget(target,{block='nearest'}={}){
  if(!target)return;
@@ -2967,11 +3600,12 @@ async function openFinderJob(id){
  if(busy||!state.jobs.some(job=>job.id===id))return;
  rememberCollectionScroll();
  if(!$('jobs-view').hidden&&selected===id&&$('detail').querySelector('form[data-editor-job]')){
-  closeSidebarMenu();revealDetail();resumeMountedEditor(id);return;
+  closeSidebarMenu();revealDetail();resumeMountedEditor(id);return true;
  }
  if(!await switchView('jobs'))return;
  detailOrigin=null;selected=id;
  renderList();renderDetail();revealDetail();updateSelectionNote(currentJobList().jobs);
+ return true;
 }
 async function openFinderFilters(){
  if(!await openFinderDestination('jobs'))return;
@@ -2985,98 +3619,305 @@ async function openFinderImport(){
 }
 function finderActions(){
  const actions=[
-  {id:'search-jobs',label:L('Stellen durchsuchen','Search jobs'),icon:'search',keywords:L('suchen suche liste sammlung job jobs','search browse list collection role roles job jobs'),run:()=>openFinderDestination('jobs')},
-  {id:'saved-jobs',label:L('Merkliste öffnen','Open saved jobs'),icon:'bookmark',keywords:L('gemerkte markierte stellen favoriten favoritenliste sterne','bookmarked saved marked jobs favorites favourites starred'),available:state.jobs.length>0,run:()=>openDashboardCollection('viewer-stars-filter','yes')},
-  {id:'due-follow-ups',label:L('Fällige Wiedervorlagen anzeigen','Show due follow-ups'),icon:'clock',keywords:L('heute fällig fällige termine überfällig rückruf meine wiedervorlage','today due overdue task tasks reminder next step follow-up followup'),available:!!collectionCalendarDay()&&state.jobs.length>0,run:()=>openDashboardCollection('followup-filter','due')},
-  {id:'import-proposals',label:L('Vorschläge importieren','Import proposals'),icon:'import',group:'intake',keywords:L('csv json datei import einfügen tabelle vorschlag importieren','csv json file import paste table proposal proposals'),run:openFinderImport},
-  {id:'add-job',label:L('Stelle hinzufügen','Add a job'),icon:'plus',group:'intake',keywords:L('neue stelle erstellen erfassen anlegen manuell','new job create capture add manually'),run:()=>openFinderDestination('new')},
-  {id:'filter-jobs',label:L('Stellen filtern','Filter jobs'),icon:'filter',keywords:L('filter suche eingrenzen ort arbeitsmodell unternehmen priorität status','filter narrow search location work model company priority status'),suggest:false,run:openFinderFilters}
+  {label:t('Stellen durchsuchen'),icon:'search',keywords:t('suchen suche liste sammlung job jobs'),run:()=>openFinderDestination('jobs')},
+  {label:t('Merkliste öffnen'),icon:'bookmark',keywords:t('gemerkte markierte stellen favoriten favoritenliste sterne'),available:state.jobs.length>0,run:()=>openDashboardCollection('viewer-stars-filter','yes')},
+  {label:t('Fällige Wiedervorlagen anzeigen'),icon:'clock',keywords:t('heute fällig fällige termine überfällig rückruf meine wiedervorlage'),available:!!collectionCalendarDay()&&state.jobs.length>0,run:()=>openDashboardCollection('followup-filter','due')},
+  {label:t('Stelle hinzufügen'),icon:'plus',group:'intake',keywords:t('neue stelle erstellen erfassen anlegen manuell'),run:()=>openFinderDestination('new')},
+  {label:t('Aus Tabelle übernehmen'),icon:'import',group:'intake',keywords:t('einfügen tabelle importieren zellen tabellenkalkulation excel sheets numbers zwischenablage'),available:canPasteJobs(),run:openTableCapture},
+  {label:t('Recherchevorschläge importieren'),icon:'import',group:'intake',keywords:t('csv json datei import recherche vorschlag vorschläge importieren'),run:openFinderImport},
+  {label:t('Stellen filtern'),icon:'filter',keywords:t('filter suche eingrenzen ort arbeitsmodell unternehmen priorität status'),suggest:false,run:openFinderFilters}
  ].filter(action=>action.available!==false);
  const detail=$('detail'),editor=detail.querySelector('form.detail-personal');
  if($('jobs-view').hidden||detail.hidden||!editor)return actions;
  actions.push(
-  {id:'next-step',label:L('Nächsten Schritt bearbeiten','Edit next step'),icon:'step',keywords:L('nächster schritt aufgabe planen','next step action task plan'),context:true,
+  {label:t('Nächsten Schritt bearbeiten'),icon:'step',keywords:t('nächster schritt aufgabe planen'),context:true,
    run:()=>focusFinderTarget(editor.elements.next_step)},
-  {id:'notes',label:L('Notizen öffnen','Open notes'),icon:'file',keywords:L('notiz notizen','note notes'),context:true,
+  {label:t('Notizen öffnen'),icon:'file',keywords:t('notiz notizen'),context:true,
    run:()=>openDetailTask('notes',editor.elements.notes)},
-  {id:'cover-letter',label:L('Anschreiben öffnen','Open cover letter'),icon:'file',keywords:L('anschreiben entwurf schreiben','cover letter draft writing'),context:true,
+  {label:t('Anschreiben öffnen'),icon:'file',keywords:t('anschreiben entwurf schreiben'),context:true,
    run:()=>focusFinderTarget(editor.elements.cover_letter_draft)}
  );
  // The detail renderer creates an anchor only for a validated HTTP(S) original URL.
  const listing=detail.querySelector('.detail-meta a');
  if(listing)actions.push(
-  {id:'original-posting',label:L('Originalanzeige öffnen','Open original job posting'),icon:'external',keywords:L('anzeige ausschreibung original link quelle website','posting listing original link source website'),context:true,run:()=>listing.click()}
+  {label:t('Originalanzeige öffnen'),icon:'external',keywords:t('anzeige ausschreibung original link quelle website'),context:true,run:()=>listing.click()}
  );
  return actions;
 }
 window.CockpitFinder?.install({getJobs:()=>state.jobs,getActions:finderActions,
- canOpen:()=>!busy&&!reviewDialog.open&&!document.body.dataset.startup,openView:openFinderDestination,openJob:openFinderJob,
- displayLocation:value=>catalogDisplay('location',value)});
+ canOpen:()=>!busy&&!document.querySelector('dialog[open]')&&!document.body.dataset.startup,openView:openFinderDestination,openJob:openFinderJob});
 
-function openPlannedJob(job,field,launcher){if(busy||!mayLeave())return;detailOrigin={jobId:job.id,view:$('overview-view').hidden?'today':'overview'};
+// The agenda uses exactly the personal editor's version and receipt contract.
+// Undo is another explicit write against that version, never a reversal of other edits.
+let planNotice=null;
+function samePlan(job,change){
+ return job?.personal_version===change.version+1&&
+  Object.keys(personalLabels).every(key=>job.personal[key]===change.after[key]);
+}
+function renderPlanNotice(focus=false){
+ const host=$('plan-feedback');
+ host.replaceChildren();host.hidden=!planNotice;
+ if(!planNotice)return;
+ const notice=planNotice,job=state.jobs.find(row=>row.id===notice.id);
+ if(notice.check&&!unconfirmedPersonal.has(notice.id)){
+  const matches=samePlan(job,notice);
+  notice.text=matches?t('Gespeicherter Stand bestätigt. ')+notice.success:
+   t('Der aktuelle Stand wurde geladen. Schritt und Termin bitte erneut prüfen.');
+  notice.check=false;notice.undo=matches&&!notice.undone;
+ }
+ if(notice.undo&&!samePlan(job,notice)){
+  if(detailOrigin?.today?.group==='plan-feedback'&&detailOrigin.jobId===notice.id){
+   planNotice=null;host.hidden=true;return;
+  }
+  notice.text=t('Seitdem hat sich die Bewerbung geändert. Der frühere Plan lässt sich hier nicht mehr wiederherstellen.');
+  notice.undo=false;
+ }
+ host.toggleAttribute('data-check',Boolean(notice.check));
+ const text=el('p',notice.text);text.tabIndex=-1;text.setAttribute('role','status');
+ const info=el('div');info.append(el('strong',notice.name),text);host.append(info);
+ if(notice.check){
+  host.append(dashboardButton(t('Stand prüfen'),async()=>{
+   if(busy)return;
+   busy=true;
+   try{await load();if(selected===notice.id)renderDetail();}
+   catch(error){notice.text=t('Abgleich fehlgeschlagen. ')+error.message;}
+   finally{busy=false;renderPlanNotice(true);}
+  }));
+ }else if(notice.undo&&samePlan(job,notice)){
+  host.append(dashboardButton(t('Rückgängig'),()=>savePlanChange(job,notice.before,t('Der frühere Plan ist wiederhergestellt.'),true)));
+  if(selectionOf(job)!=='pass'&&!job.personal.followup_on.trim()){
+   const next=dashboardButton(t('Nächsten Schritt planen'),()=>openPlannedJob(job,'next_step',next),'plan-another');
+   host.append(next);
+  }
+ }
+ if(!notice.check)host.append(dashboardButton(t('Schließen'),()=>{
+  if(busy)return;planNotice=null;renderPlanNotice();focusFinderTarget($('today-title'));
+ },'plan-notice-close'));
+ if(focus)focusFinderTarget(text,{block:'center'});
+}
+async function savePlanChange(job,after,success,undone=false){
+ if(busy||dirty||workspace?.changed||!completePersonalBase(job)||unconfirmedPersonal.has(job.id))return;
+ const current=state.jobs.find(item=>item.id===job.id);
+ if(current?.personal_version!==job.personal_version){message(t('Der Plan hat sich geändert. Bitte aktualisieren.'));return;}
+ const notice={id:job.id,version:job.personal_version,name:job.research.title+' · '+job.research.employer,
+  before:job.personal,after,success,undone,text:t('Plan wird gespeichert …')};
+ busy=true;planNotice=notice;
+ renderPlanNotice();
+ try{
+  const result=await requestPersonal(job.id,notice.version,after,undone?{}:{plan_day:collectionCalendarDay()});
+  Object.assign(current,confirmedPersonal(current,result,after));
+  notice.undo=!undone;notice.text=success;
+  try{await reloadAfterWrite(job.id);}catch(error){
+   renderToday();renderOverview();renderList();
+   notice.text+=t(' Gespeichert. Ansicht konnte nicht aktualisiert werden. ')+error.message;
+  }
+  if(selected===job.id)renderDetail();
+ }catch(error){
+  if(!definiteWriteRejection(error)||error.status===409){
+   unconfirmedPersonal.add(job.id);notice.check=true;
+   notice.text=error.status===409?t('Der Plan hat sich inzwischen geändert.'):t('Speichern nicht bestätigt. Bitte erst den Stand prüfen.');
+   renderList();renderToday();if(selected===job.id)renderDetail();
+  }else notice.text=t('Plan nicht gespeichert. ')+error.message;
+ }finally{busy=false;renderPlanNotice(true);}
+}
+function planDialog(job,move=false){
+ if(busy||dirty||unconfirmedPersonal.has(job.id)||planNotice?.check)return;
+ if(workspace?.changed){message(workspace.warning);return;}
+ const dialog=$('finish-plan'),{personal}=job;
+ const note=$('finish-note'),record=note.querySelector('input'),confirm=$('finish-confirm');
+ const step=!!personal.next_step.trim(),date=!!personal.followup_on.trim();
+ const cancelPlan=selectionOf(job)==='pass';
+ $('finish-title').textContent=move?t('Wiedervorlage verschieben'):cancelPlan?t('Plan streichen'):step?t('Schritt abschließen'):t('Wiedervorlage entfernen');
+ $('finish-job').textContent=job.research.title+' · '+job.research.employer;
+ $('finish-details').replaceChildren();
+ if(step)$('finish-details').append(el('p',personal.next_step,'finish-step'));
+ if(date)$('finish-details').append(el('p',t('Wiedervorlage · ')+catalogDate(personal.followup_on)));
+ $('finish-cancel').onclick=()=>dialog.close();
+ $('move-reminder').hidden=!move;
+ $('finish-effect').hidden=move;
+ record.checked=false;note.hidden=move||!step||cancelPlan;
+ if(move){
+  prepareMove(job,dialog,confirm);
+  dialog.showModal();
+  return;
+ }
+ $('finish-preview').removeAttribute('data-warning');
+ $('finish-effect').textContent=(step&&date?t('Schritt und Wiedervorlage werden entfernt.'):step?t('Der Schritt wird entfernt.'):t('Die Wiedervorlage wird entfernt.'))+
+  t(' Status, Sichtung und Bewerbungsfrist bleiben erhalten.');
+ let after;
+ function preview(){
+  const output=$('finish-preview');
+  output.hidden=!record.checked;confirm.disabled=false;
+  confirm.textContent=cancelPlan?t('Plan streichen'):record.checked?t('Abschließen und notieren'):step?t('Schritt entfernen'):t('Wiedervorlage entfernen');
+  try{
+   after=CockpitPlanning.finishPlan(personal,collectionCalendarDay(),record.checked);
+   output.textContent=after.notes.slice(personal.notes.length).trimStart();
+  }catch(error){output.hidden=false;output.textContent=error.message;confirm.disabled=true;}
+ }
+ preview();record.onchange=preview;
+ confirm.onclick=()=>{
+  if(confirm.disabled||busy)return;
+  dialog.close();
+  savePlanChange(job,after,record.checked?t('Schritt abgeschlossen und in den Notizen festgehalten.'):
+   step&&date?t('Schritt und Wiedervorlage entfernt.'):step?t('Schritt entfernt.'):t('Wiedervorlage entfernt.'));
+ };
+ dialog.showModal();
+}
+function prepareMove(job,dialog,confirm){
+ const {personal}=job,original=CockpitPlanning.isoDate(personal.followup_on);
+ const today=collectionCalendarDay(),deadline=CockpitPlanning.sourcedDeadline(job.research);
+ const field=$('reminder-date'),options=$('reminder-options'),output=$('finish-preview');
+ field.value=original;
+ confirm.textContent=t('Verschieben');
+ function preview(){
+  const date=CockpitPlanning.isoDate(field.value);
+  confirm.disabled=!date||!field.validity.valid||date===original;
+  const late=deadline&&date>deadline&&!CockpitPlanning.deadlineContext(job,today);
+  output.hidden=false;
+  output.toggleAttribute('data-warning',Boolean(late));
+  output.textContent=late?t('Die neue Wiedervorlage liegt nach der Bewerbungsfrist laut Quelle (')+catalogDate(deadline)+').':
+   t('Nur die Wiedervorlage ändert sich.')+(deadline?t(' Bewerbungsfrist laut Quelle · ')+catalogDate(deadline):'');
+  for(const button of options.children)button.setAttribute('aria-pressed',String(button.value===date));
+ }
+ field.oninput=field.onchange=preview;
+ options.replaceChildren();
+ const choices=[
+  [CockpitPlanning.offsetCalendarDay(today,1),t('Morgen')],
+  [CockpitPlanning.offsetCalendarDay(today,7),t('In einer Woche')],
+  [CockpitPlanning.dayBeforeDeadline(job,today),t('Tag vor der Frist')]
+ ];
+ const listed=new Set([original]);
+ for(const [date,label] of choices){
+  if(!date||listed.has(date))continue;
+  listed.add(date);
+  const button=dashboardButton(label+' · '+catalogDate(date),()=>{field.value=date;preview();});
+  button.value=date;options.append(button);
+ }
+ preview();
+ confirm.onclick=()=>{
+  preview();
+  if(confirm.disabled||busy)return;
+  const date=field.value;
+  dialog.close();
+  savePlanChange(job,{...personal,followup_on:date},
+   t('Wiedervorlage vom ')+catalogDate(original)+t(' auf den ')+catalogDate(date)+t(' verschoben.'));
+ };
+}
+function planContext(job){
+ const labels=[];
+ if(selectionOf(job)!=='undecided')labels.push(selectionLabels[selectionOf(job)]);
+ if(job.personal.applied_on?.trim())labels.push(applicationText(job.personal));
+ return labels.join(' · ');
+}
+function noteExcerpt(job){
+ const compact=Array.from((job.personal.notes||'').trim().replace(/\s+/gu,' '));
+ return compact.slice(0,125).join('')+(compact.length>125?' …':'');
+}
+function addNotePreview(host,job){
+ const text=noteExcerpt(job);
+ if(text)host.append(el('p',t('Notiz · ')+text,'note-excerpt'));
+}
+function agendaPosition(){
+ const view=$('today-view');
+ return {
+  limits:Object.fromEntries([...view.querySelectorAll('.plan-section[data-limit]')].map(s=>[s.id,Number(s.dataset.limit)])),
+  openGroups:[...view.querySelectorAll('.plan-disclosure[open] > .plan-section')].map(group=>group.id)
+ };
+}
+function openPlannedJob(job,field,launcher){
+ if(busy||!mayLeave())return;
+ detailOrigin={jobId:job.id,field,view:$('overview-view').hidden?'today':'overview'};
+ if(detailOrigin.view==='overview')detailOrigin.place=applications.position(launcher);
  if(detailOrigin.view==='today'&&launcher){
-  const section=launcher.closest('.plan-section, #today-recent'),view=$('today-view');
+  const section=launcher.closest('.plan-section, #today-recent, #today-resume, #today-changes, #plan-feedback');
   detailOrigin.today={jobId:job.id,group:section.id,deadline:section.dataset.kind==='deadline',scrollTop:window.scrollY,
-   limits:Object.fromEntries([...view.querySelectorAll('.plan-section[data-limit]')].map(s=>[s.id,Number(s.dataset.limit)])),
-   openGroups:[...view.querySelectorAll('.plan-disclosure[open] > .plan-section')].map(group=>group.id)};
+   changeId:launcher.closest('[data-change-id]')?.dataset.changeId,...agendaPosition()};
  }
  dirty=false;selected=job.id;switchView('jobs');renderList();renderDetail();revealDetail();
- if(detailOrigin.today?.deadline){
+ if(field==='draft'){
+  openDetailTask('draft',$('personal-cover_letter_draft'),{block:'center'});
+ }else if(field==='change'){
+  const heading=$('detail').querySelector('[data-history-id="'+detailOrigin.today.changeId+'"] h3');
+  openDetailTask('sources',heading,{block:'start'});
+ }else if(field==='deadline'||detailOrigin.today?.deadline){
   openDetailTask('sources',$('job-deadline-title'),{block:'start'});
  }else{
   const input=field&&document.querySelector('#detail [name="'+field+'"]:not([hidden]), #detail [data-date-text="'+field+'"]:not([hidden])');
   openDetailTask('application',input,{block:field?'center':'nearest'});
  }
 }
-function appendPlanText(card,text,kind){
- const step=kind==='step';
- if(text.length<=360&&text.split(/\r?\n/).length<=5){
-  card.append(el('p',text,step?'plan-action':''));
-  return;
- }
- const preview=Array.from(text.replace(/\s+/g,' ').trim());
- const excerpt=preview.slice(0,180).join('')+(preview.length>180?' …':'');
- card.append(el('p',L('Auszug: {0}','Excerpt: {0}',excerpt),step?'plan-action':''));
- const full=el('details',undefined,step?'plan-step-details':'plan-deadline-details');
- const summary=step?L('Vollständigen Schritt anzeigen','Show full step'):
-  L('Vollständigen Fristhinweis prüfen','Review full deadline note');
- full.append(el('summary',summary),el('p',text,step?'plan-full-step':'plan-full-note'));
- card.append(full);
+function appendPlanText(card,text,kind){const step=kind==='step';if(text.length>360||text.split(/\r?\n/).length>5){const preview=Array.from(text.replace(/\s+/g,' ').trim());card.append(el('p',t('Auszug: ')+preview.slice(0,180).join('')+(preview.length>180?' …':''),step?'plan-action':''));const full=el('details',undefined,step?'plan-step-details':'plan-deadline-details');full.append(el('summary',step?t('Vollständigen Schritt anzeigen'):t('Vollständigen Fristhinweis prüfen')),el('p',text,step?'plan-full-step':'plan-full-note'));card.append(full);}else card.append(el('p',text,step?'plan-action':''));}
+// A draft or reminder remains useful after a deadline. Flag the date at
+// the point of action, without guessing whether the employer is still hiring.
+function showDeadlineCaution(host,job){
+ const today=collectionCalendarDay();
+ if(!today)return;
+ const deadline=CockpitPlanning.deadlineEntry(job,today);
+ if(!deadline||deadline.context)return;
+ const reminder=CockpitPlanning.isoDate(job.personal.followup_on);
+ const date=catalogDate(deadline.date);
+ let label;
+ if(deadline.days<0)label=t('Bewerbungsfrist laut Quelle war am ')+date;
+ else if(deadline.days===0)label=t('Bewerbungsfrist laut Quelle heute');
+ else if(reminder&&reminder>deadline.date)label=t('Frist vor Wiedervorlage · ')+date;
+ else return;
+ const check=dashboardButton(label+' →',()=>openPlannedJob(job,'deadline',check),'deadline-caution');
+ check.setAttribute('aria-label',[label,t('Frist prüfen'),job.research.title,job.research.employer].filter(Boolean).join(' · '));
+ host.append(check);
 }
 function planCard(item,kind){
  const j=item.job,card=el('article',undefined,'plan-card'),nextStep=j.personal.next_step||'';
  card.dataset.jobId=j.id;card.dataset.timing=item.days===0?'today':item.days<0?'past':'';
  const header=el('div',undefined,'plan-card-header');
  const role=el('div',undefined,'plan-card-role');
- role.append(el('h3',j.research.title||L('Stelle ohne Titel','Untitled job')));
+ role.append(el('h3',j.research.title||t('Stelle ohne Titel')));
  if(j.research.employer)role.append(el('p',j.research.employer,'plan-company'));
  header.append(role);
  if(item.date){
-  const timing=el('div',undefined,'plan-timing');
-  const when=item.days<0?(kind==='deadline'?L('Verstrichen','Passed'):L('Überfällig','Overdue')):item.days===0?
-   (kind==='deadline'?L('Heute laut Quelle','Today according to source'):L('Heute fällig','Due today')):(item.days===1?L('In 1 Tag','In 1 day'):L('In {0} Tagen','In {0} days',CockpitLocale.number(item.days)));
+  const canMove=kind!=='deadline'&&completePersonalBase(j);
+  const timing=canMove?dashboardButton(undefined,()=>planDialog(j,true),'plan-timing move-reminder'):el('div',undefined,'plan-timing');
+  const when=item.days<0?(kind==='deadline'?t('Verstrichen'):t('Überfällig')):item.days===0?
+   (kind==='deadline'?t('Heute laut Quelle'):t('Heute fällig')):t`In ${item.days} ${item.days===1?t('Tag'):t('Tagen')}`;
   const date=el('time',catalogDate(item.date));date.dateTime=item.date;
   timing.append(el('strong',when),date);
+  if(canMove){
+   timing.title=t('Wiedervorlage verschieben');
+   timing.setAttribute('aria-haspopup','dialog');
+   timing.setAttribute('aria-label',when+' · '+date.textContent+t(' · Wiedervorlage verschieben · ')+j.research.title+' · '+j.research.employer);
+   timing.disabled=unconfirmedPersonal.has(j.id)||Boolean(planNotice?.check);
+  }
   header.append(timing);
  }
  const content=el('div',undefined,'plan-card-content');
  const body=el('div',undefined,'plan-card-body');
  const actions=el('div',undefined,'plan-card-actions');
  if(kind==='deadline'){
+  if(item.context)body.append(el('p',planContext(j),'plan-context'));
   appendPlanText(body,j.research.deadline_note,'deadline');
-  body.append(el('p',L('Quelle geprüft am {0}','Source checked on {0}',catalogDate(j.research.deadline_checked_on)),'muted plan-source-date'));
-  actions.append(safeLink(j.research.deadline_source_url,L('Fristquelle öffnen ↗','Open deadline source ↗')));
+  body.append(el('p',t('Quelle geprüft am ')+catalogDate(j.research.deadline_checked_on),'muted plan-source-date'));
+  actions.append(safeLink(j.research.deadline_source_url,t('Fristquelle öffnen ↗')));
  }else{
-  if(kind==='unparsed')body.append(el('p',L('Datum unklar · {0}','Unclear date · {0}',item.raw),'plan-date-unknown'));
+  if(kind==='unparsed')body.append(el('p',t('Datum unklar · ')+item.raw,'plan-date-unknown'));
   if(nextStep.trim())appendPlanText(body,nextStep,'step');
+  const context=planContext(j);
+  if(context)body.append(el('p',context,'plan-context'));
   const labels=[j.personal.application_status,j.personal.priority].filter(value=>value?.trim());
   if(labels.length)body.append(el('p',labels.join(' · '),'muted plan-work-status'));
+  showDeadlineCaution(body,j);
+  if($('today-resume').querySelector('.today-letter')?.dataset.jobId!==j.id)addNotePreview(body,j);
  }
- const action=kind==='deadline'?L('Frist prüfen','Review deadline'):kind==='unparsed'?L('Datum klären','Clarify date'):nextStep.trim()?L('Schritt bearbeiten','Edit step'):L('Schritt festlegen','Set next step');
- const button=el('button',L('{0} →','{0} →',action));button.type='button';
- uiAttr(button,'aria-label',CockpitLocale.join([action,j.research.title||L('Stelle ohne Titel','Untitled job'),j.research.employer].filter(Boolean)));
+ const action=kind==='deadline'?t('Frist prüfen'):kind==='unparsed'?t('Datum klären'):nextStep.trim()?t('Schritt bearbeiten'):t('Schritt festlegen');
+ const button=el('button',action+' →');button.type='button';
+ button.setAttribute('aria-label',`${action} · ${j.research.title||t('Stelle ohne Titel')}${j.research.employer?' · '+j.research.employer:''}`);
  button.addEventListener('click',()=>openPlannedJob(j,kind==='deadline'?null:kind==='unparsed'?'followup_on':'next_step',button));
  actions.append(button);
+ if(kind!=='deadline'&&completePersonalBase(j)){
+  const end=dashboardButton(selectionOf(j)==='pass'?t('Plan streichen'):nextStep.trim()?t('Abschließen'):t('Termin entfernen'),()=>planDialog(j),'finish-action');
+  end.setAttribute('aria-label',[end.textContent,j.research.title,j.research.employer].filter(Boolean).join(' · '));
+  end.disabled=unconfirmedPersonal.has(j.id)||Boolean(planNotice?.check);
+  if(end.disabled)end.title=t('Stand prüfen oder Heute aktualisieren');
+  actions.append(end);
+ }
  content.append(body,actions);
  card.append(header,content);
  return card;
@@ -3101,14 +3942,23 @@ function dashboardButton(label,onClick,className){
  button.addEventListener('click',onClick);
  return button;
 }
+function firstJobChoices({welcome=false,pending=false,label=t('Erste Stelle erfassen')}={}){
+ const choices=el('div',undefined,'dashboard-actions');
+ const manual=dashboardButton(label,openNewJob,pending?'':'primary');
+ const table=dashboardButton(t('Aus Tabelle übernehmen'),openTableCapture);
+ table.classList.add('start-table');
+ table.setAttribute('aria-haspopup','dialog');
+ if(welcome)manual.id='start-manual';
+ choices.append(manual,table);
+ return choices;
+}
 function renderFirstSteps(host,pending){
  const section=el('section',undefined,'dashboard-empty');
- section.append(el('h3',L('Noch keine Stellen gespeichert','No jobs saved yet')));
- const actions=el('div',undefined,'dashboard-actions');
- const manual=dashboardButton(L('Erste Stelle erfassen','Add your first job'),openNewJob,pending?'':'primary');
- manual.id='start-manual';
- const proposalLabel=pending===1?L('1 Vorschlag prüfen','Review 1 proposal'):L('{0} Vorschläge prüfen','Review {0} proposals',CockpitLocale.number(pending));
- const proposals=dashboardButton(pending?proposalLabel:L('Vorschläge importieren','Import proposals'),()=>{
+ section.append(el('h3',t('Noch keine Stellen gespeichert')),
+  el('p',t('Unternehmen und Titel reichen für den Anfang. Mit einer Wiedervorlage erscheint dein nächster Schritt hier.')));
+ const actions=firstJobChoices({welcome:true,pending});
+ const proposalLabel=pending===1?t('1 Vorschlag prüfen'):pending+t(' Vorschläge prüfen');
+ const proposals=dashboardButton(pending?proposalLabel:t('Recherchevorschläge importieren'),()=>{
   if(pending){openPendingReview();return;}
   if(busy||!mayLeave())return;
   dirty=false;
@@ -3117,28 +3967,49 @@ function renderFirstSteps(host,pending){
   focusIntake('intake-heading');
  },pending?'primary':'');
  proposals.id='start-proposals';
- if(pending)actions.append(proposals,manual);
- else actions.append(manual,proposals);
+ if(pending)actions.prepend(proposals);
  section.append(actions);
+ if(!pending){
+  const research=el('p',undefined,'first-research');
+  research.append(proposals,el('span',t('CSV oder JSON im Jobcockpit-Format')));
+  section.append(research);
+ }
+ if(!state.temporary_demo)section.append(el('p',t('Deine Daten bleiben lokal. Unter „Datensicherung“ kannst du eine Kopie speichern.')));
  host.append(section);
 }
-function deadlineCoverage(plan,jobCount){
+function deadlineCoverage(plan,jobCount,includeLinks){
  const notes=[];
- if(plan.unknownDeadlines===jobCount)notes.push(L('Für die gespeicherten Stellen ist keine Bewerbungsfrist belegt.','No saved jobs have an application deadline documented by a source.'));
+ if(plan.unknownDeadlines===jobCount)notes.push(t('Für die gespeicherten Stellen ist keine Bewerbungsfrist belegt.'));
  else if(plan.unknownDeadlines)notes.push(plan.unknownDeadlines===1?
-  L('Für eine Stelle ist keine Bewerbungsfrist belegt.','One job has no application deadline documented by a source.'):
-  L('Für {0} Stellen ist keine Bewerbungsfrist belegt.', 'There is no documented application deadline for {0} jobs.',CockpitLocale.number(plan.unknownDeadlines)));
- if(plan.laterDeadlines)notes.push(plan.laterDeadlines===1?
-  L('Eine belegte Frist liegt mehr als 14 Tage in der Zukunft.','One documented deadline is more than 14 days away.'):
-  L('{0} belegte Fristen liegen mehr als 14 Tage in der Zukunft.', '{0} documented deadlines are more than 14 days away.',CockpitLocale.number(plan.laterDeadlines)));
- return notes.length?CockpitLocale.join(notes,' '):'';
+  t('Für eine Stelle ist keine Bewerbungsfrist belegt.'):
+  t`Für ${plan.unknownDeadlines} Stellen ist keine Bewerbungsfrist belegt.`);
+ const related=includeLinks&&plan.contextDeadlines.length,later=includeLinks&&plan.laterDeadlines.length;
+ if(!related&&!later&&!notes.length)return null;
+ const coverage=el('div',undefined,'deadline-coverage');
+ function addLink(id,label){
+  const link=dashboardButton(label,()=>focusAgendaGroup(id),'context-deadline-link');
+  link.setAttribute('aria-controls',id);
+  coverage.append(link);
+ }
+ if(later)addLink('today-later-deadlines',later===1?t('1 Frist in mehr als 14 Tagen'):t`${later} Fristen in mehr als 14 Tagen`);
+ if(related)addLink('today-context-deadlines',(related===1?t('1 Frist'):related+t(' Fristen'))+t(' bei Bewerbung oder „Passt nicht“'));
+ if(notes.length)coverage.append(el('span',notes.join(' ')));
+ return coverage;
+}
+function focusAgendaGroup(id){
+ const section=$(id),disclosure=section.closest('details');
+ if(disclosure)disclosure.open=true;
+ const heading=$(id+'-title');
+ if(!disclosure)heading.tabIndex=-1;
+ heading.focus({preventScroll:true});
+ revealInView(heading,{block:'start'});
 }
 function renderDeadlineContext(coverage){
  const context=el('section',undefined,'today-deadline-context');
- const heading=el('h2',L('Bewerbungsfristen laut Quellen','Application deadlines from sources'));
+ const heading=el('h2',t('Bewerbungsfristen laut Quellen'));
  heading.id='today-deadline-context-title';
  context.setAttribute('aria-labelledby',heading.id);
- context.append(heading,el('p',coverage,'deadline-coverage'));
+ context.append(heading,coverage||el('p',t('Heute und in den nächsten 14 Tagen ist keine Frist belegt.'),'deadline-coverage'));
  return context;
 }
 function renderAgendaSection(group,saved){
@@ -3147,13 +4018,14 @@ function renderAgendaSection(group,saved){
  part.id=id;
  part.dataset.kind=kind;
  const header=el('div',undefined,'plan-section-header');
- const heading=el('h2',title);
+ const heading=folded?el('summary',`${title} (${items.length})`):el('h2',title);
  heading.id=id+'-title';
  part.setAttribute('aria-labelledby',heading.id);
  const count=el('p',undefined,'muted plan-count');
  count.setAttribute('aria-live','polite');
- header.append(heading,count);
- part.append(header);
+ if(!folded)header.append(heading);
+ header.append(count);
+ if(!folded||items.length>5)part.append(header);
  if(note)part.append(el('p',note,'muted plan-section-note'));
  const cards=el('div',undefined,'plan-cards');
  const lastPage=5+10*Math.ceil(Math.max(0,items.length-5)/10);
@@ -3162,72 +4034,126 @@ function renderAgendaSection(group,saved){
   const index=items.findIndex(item=>item.job.id===saved.jobId);
   if(index>=shown)shown=5+10*Math.ceil((index+1-5)/10);
  }
- const more=dashboardButton(L('Weitere anzeigen','Show more'),()=>{
+ const more=dashboardButton(t('Weitere anzeigen'),()=>{
   const firstNew=shown;
   shown+=10;
   render();
   const next=cards.children[firstNew]?.querySelector('h3');
   if(next){next.tabIndex=-1;next.focus({preventScroll:true});revealInView(next);}
  },'plan-more');
- const less=dashboardButton(L('Weniger anzeigen','Show fewer'),()=>{
+ const less=dashboardButton(t('Weniger anzeigen'),()=>{
   shown=5;
   render();
   more.focus({preventScroll:true});
   revealInView(more);
  },'plan-less');
- uiAttr(less,'aria-label',L('{0} auf fünf Einträge begrenzen','Show only five items for {0}',title));
+ less.setAttribute('aria-label',title+t(' auf fünf Einträge begrenzen'));
  function render(){
   part.dataset.limit=String(shown);
-  uiText(count,items.length>5?L('{0} von {1} sichtbar','Showing {0} of {1}',CockpitLocale.number(Math.min(shown,items.length)),CockpitLocale.number(items.length)):'');
+  count.textContent=items.length>5?t`${Math.min(shown,items.length)} von ${items.length} sichtbar`:'';
   cards.replaceChildren(...items.slice(0,shown).map(item=>planCard(item,kind)));
   const moreCount=Math.min(10,items.length-shown);
   more.hidden=moreCount<=0;
-  if(!more.hidden)uiText(more,moreCount===1?L('Einen weiteren Eintrag anzeigen','Show one more item'):L('Weitere {0} anzeigen','Show {0} more',CockpitLocale.number(moreCount)));
+  if(!more.hidden)more.textContent=moreCount===1?t('Einen weiteren Eintrag anzeigen'):t`Weitere ${moreCount} anzeigen`;
   less.hidden=shown<=5;
  }
  part.append(cards);
  const footer=el('div',undefined,'plan-section-footer');
  footer.append(more,less);
  if(id==='today-due'){
-  const collection=dashboardButton(L('In Stellen anzeigen','Show in Jobs'),()=>openDashboardCollection('followup-filter','due'),'plan-collection');
-  uiAttr(collection,'aria-label',L('Fällige Wiedervorlagen in Stellen anzeigen','Show due follow-ups in Jobs'));
+  const collection=dashboardButton(t('In Stellen anzeigen'),()=>openDashboardCollection('followup-filter','due'),'plan-collection');
+  collection.setAttribute('aria-label',t('Fällige Wiedervorlagen in Stellen anzeigen'));
+  footer.append(collection);
+ }else if(kind==='deadline'&&items.length>1){
+  const collection=dashboardButton(t('In Stellen anzeigen'),()=>openDashboardCollection('deadline-filter',items[0].group),'plan-collection');
+  collection.setAttribute('aria-label',title+' · '+t('In Stellen anzeigen'));
   footer.append(collection);
  }
  part.append(footer);
- if(coverage)part.append(el('p',coverage,'deadline-coverage'));
+ if(coverage)part.append(coverage);
  render();
  if(!folded)return part;
  const disclosure=el('details',undefined,'plan-disclosure');
  disclosure.open=saved?.openGroups?.includes(id)||false;
- disclosure.append(el('summary',L('{0} ({1})','{0} ({1})',title,CockpitLocale.number(items.length))),part);
+ disclosure.append(heading,part);
  return disclosure;
 }
 function recentJobsForPlanning(jobs,today){
- const recent=jobs.map(job=>({job,date:CockpitPlanning.isoDate(job.research.added_on)}))
-  .filter(item=>item.date&&item.date<=today)
-  .sort((a,b)=>compareExact(b.date,a.date)||compareJobIds(a.job,b.job))
+ const recent=CockpitCollection.addedEntries(jobs)
+  .filter(({job,date})=>date&&date<=today&&!CockpitPlanning.deadlineContext(job,today)&&!job.cover_letter_draft?.trim())
   .slice(0,3);
  if(!recent.length)return null;
- const section=el('section',undefined,'recent-jobs'),heading=el('h2',L('Zuletzt aufgenommene Stellen','Recently added jobs')),list=el('ul');
+ const section=el('section',undefined,'recent-jobs'),heading=el('h2',t('Zuletzt aufgenommene Stellen')),list=el('ul');
  const header=el('div',undefined,'recent-header');
  section.id='today-recent';heading.id='today-recent-title';section.setAttribute('aria-labelledby',heading.id);
  header.append(heading);
  for(const {job,date} of recent){
-  const row=el('li'),title=job.research.title||L('Stelle ohne Titel','Untitled job'),employer=job.research.employer;
+  const row=el('li'),title=job.research.title||t('Stelle ohne Titel'),employer=job.research.employer;
   row.dataset.jobId=job.id;
   const savedDate=catalogDate(date);
   const open=dashboardButton(undefined,()=>openPlannedJob(job,'next_step',open),'recent-job');
-  uiAttr(open,'aria-label',CockpitLocale.join([L('Schritt planen','Plan next step'),title,employer,L('aufgenommen am {0}','added on {0}',savedDate)].filter(Boolean)));
+  open.setAttribute('aria-label',t`Schritt planen · ${title}${employer?' · '+employer:''} · aufgenommen am ${savedDate}`);
   const role=el('span',undefined,'recent-identity');
   role.append(el('span',title,'recent-role'));
   if(employer)role.append(el('span',employer,'recent-employer'));
   const meta=el('span',undefined,'recent-meta');
   const when=el('time',savedDate);when.dateTime=date;
-  meta.append(when,el('span',L('Schritt planen →','Plan next step →'),'recent-action'));
+  meta.append(when,el('span',t('Schritt planen →'),'recent-action'));
   open.append(role,meta);row.append(open);list.append(row);
  }
  section.append(header,list);
  return section;
+}
+function renderLetterResume(today){
+ const {job,total}=CockpitPlanning.letterToResume(state.jobs,today);
+ if(!job||interruptionFor(job.id))return;
+ const item=el('div',undefined,'today-letter'),text=el('div');
+ item.dataset.jobId=job.id;
+ text.append(el('strong',job.research.title),el('span',job.research.employer));
+ showDeadlineCaution(text,job);
+ addNotePreview(text,job);
+ const open=dashboardButton(t('Weiterschreiben'),()=>openPlannedJob(job,'draft',open),'resume-draft');
+ open.setAttribute('aria-label',t('Anschreiben weiterschreiben · ')+job.research.title+' · '+job.research.employer);
+ item.append(text,open);
+ if(total>1)item.append(dashboardButton(t('Alle ')+total+t(' Entwürfe'),()=>openDashboardCollection('draft-filter','saved'),'all-letters'));
+ $('today-resume').append(item);
+}
+function renderRecentChanges(today,saved){
+ const jobs=new Map(state.jobs.map(job=>[job.id,job]));
+ const items=CockpitResearch.recentChanges(state.proposals,today)
+  .filter(item=>jobs.has(item.proposal.job_id)&&!uncertainResolutions.has(item.proposal.id));
+ if(!items.length)return;
+ const area=el('details',undefined,'recent-changes'),summary=el('summary');
+ const first=items[0],job=jobs.get(first.proposal.job_id);
+ summary.append(el('strong',t('Übernommene Recherche · letzte 7 Tage (')+items.length+')'),
+  el('span',job.research.employer+' · '+labels[first.keys[0]]+(items.length>1?t(' und weitere'):'')));
+ area.append(summary);
+ const list=el('div'),more=dashboardButton(t('Weitere Änderungen anzeigen'),()=>show(true));
+ let count=0;
+ function show(moveFocus){
+  const start=count;
+  for(const {proposal,keys,day} of items.slice(start,start+5)){
+   const job=jobs.get(proposal.job_id),key=keys[0];
+   const card=el('article');
+   card.dataset.changeId=proposal.id;card.dataset.jobId=job.id;
+   const text=el('div'),label=job.research.title+' · '+job.research.employer;
+   text.append(el('h3',label),el('p',catalogDate(day)+' · '+labels[key]+(keys.length>1?' (+'+(keys.length-1)+')':''),'muted'));
+   const values=el('p',undefined,'recent-fact');
+   const before=proposal.before[key],after=proposal.patch[key];
+   values.append(el('span',before?.trim()?reviewHeaderText(before,105):t('Keine Angabe')),
+    el('span',' → '),el('strong',after?.trim()?reviewHeaderText(after,105):t('Geleert')));
+   text.append(values);
+   const open=dashboardButton(t('Änderung und Quellen'),()=>openPlannedJob(job,'change',open));
+   open.setAttribute('aria-label',t('Änderung und Quellen · ')+label);
+   card.append(text,open);list.append(card);count++;
+  }
+  more.hidden=count>=items.length;
+  if(moveFocus)focusFinderTarget(list.children[start]?.querySelector('button'));
+ }
+ area.append(list,more);$('today-changes').append(area);
+ const needed=items.findIndex(item=>String(item.proposal.id)===saved?.changeId);
+ do{show(false);}while(count<=needed);
+ area.open=needed!==-1;
 }
 function renderToday(saved){
  const host=$('today-content'),summary=$('today-summary'),date=$('today-subtitle');
@@ -3239,50 +4165,63 @@ function renderToday(saved){
  summary.replaceChildren();
  const {pending,unclear}=resolutionCounts();
  review.hidden=!state.jobs.length||!pending;
- uiText(review,pending===1?L('1 Recherchevorschlag prüfen','Review 1 research proposal'):L('{0} Recherchevorschläge prüfen','Review {0} research proposals',CockpitLocale.number(pending)));
+ review.textContent=pending===1?t('1 Recherchevorschlag prüfen'):t`${pending} Recherchevorschläge prüfen`;
+ const relevant=CockpitResearch.connectionSummary(relatedProposals());
+ if(relevant)review.append(el('small',t('Zu deinen Stellen · ')+relevant));
  const today=collectionCalendarDay();
  date.hidden=!today;
- uiText(date,today?CockpitLocale.formatDate(today,{dateStyle:'full'}):'');
+ date.textContent=today?new Intl.DateTimeFormat(language.locale,{dateStyle:'full',timeZone:'UTC'}).format(new Date(today+'T00:00:00Z')):'';
+ if(today&&language.timeZone!==Intl.DateTimeFormat().resolvedOptions().timeZone)date.append(' · '+language.timeZone);
+ renderPlanNotice();
+ $('today-resume').replaceChildren();
+ $('today-changes').replaceChildren();
  if(!state.jobs.length){renderFirstSteps(host,pending);return;}
  if(!today){
-  const warning=el('p',L('Kalendertag fehlt. Lade den Stand neu.','The calendar date is unavailable. Refresh the workspace.'),'agenda-clear');
+  const warning=el('p',t('Kalendertag fehlt. Lade den Stand neu.'),'agenda-clear');
   warning.setAttribute('role','status');
   host.append(warning);
   return;
  }
+ renderLetterResume(today);
+ renderListResume();
+ renderRecentChanges(today,saved);
  const plan=CockpitPlanning.buildPlan(state.jobs,today);
  const dueToday=plan.due.filter(item=>item.days===0),overdue=plan.due.filter(item=>item.days<0);
- const dueNote=dueToday.length&&overdue.length?L('{0} heute fällig · {1} überfällig','{0} due today · {1} overdue',CockpitLocale.number(dueToday.length),CockpitLocale.number(overdue.length)):'';
+ const dueNote=dueToday.length&&overdue.length?t`${dueToday.length} heute fällig · ${overdue.length} überfällig`:'';
  const upcomingWeek=plan.upcoming.filter(item=>item.days<=7);
- const coverage=deadlineCoverage(plan,state.jobs.length);
  const groups=[
-  {id:'today-due',title:L('Meine fälligen nächsten Schritte','My next steps due'),short:L('Fällige Schritte','Steps due'),items:[...dueToday,...overdue],kind:'personal',note:dueNote},
-  {id:'today-deadlines',title:L('Bewerbungsfristen laut Quellen','Application deadlines from sources'),short:L('Bewerbungsfristen','Application deadlines'),items:plan.deadlines,kind:'deadline',note:L('Heute und in den nächsten 14 Tagen.','Today and over the next 14 days.'),coverage},
-  {id:'today-week',title:L('Meine nächsten 7 Tage','My next 7 days'),short:L('Nächste 7 Tage','Next 7 days'),items:upcomingWeek,kind:'personal'},
-  {id:'today-unparsed',title:L('Persönliches Datum klären','Review personal dates'),short:L('Datum klären','Review dates'),items:plan.unparsed,kind:'unparsed'},
-  {id:'today-undated',title:L('Nächster Schritt ohne Termin','Next steps without a date'),short:L('Ohne Termin','No date set'),items:plan.undated,kind:'undated'},
-  {id:'today-later',title:L('Spätere Wiedervorlagen','Later follow-ups'),short:L('Spätere Termine','Later dates'),items:plan.upcoming.filter(item=>item.days>7),kind:'personal',folded:true},
-  {id:'today-expired',title:L('Vergangene Fristen prüfen','Review past deadlines'),short:L('Vergangene Fristen','Past deadlines'),items:plan.expiredDeadlines,kind:'deadline',folded:true,note:L('Ob die Stelle noch offen ist, zeigt die aktuelle Anzeige.','Check the current posting to see whether the job is still open.')}
+  {id:'today-due',title:t('Meine fälligen nächsten Schritte'),short:t('Fällige Schritte'),items:[...dueToday,...overdue],kind:'personal',note:dueNote},
+  {id:'today-deadlines',title:t('Bewerbungsfristen laut Quellen'),short:t('Bewerbungsfristen'),items:plan.deadlines,kind:'deadline',note:t('Heute und in den nächsten 14 Tagen.')},
+  {id:'today-week',title:t('Meine nächsten 7 Tage'),short:t('Nächste 7 Tage'),items:upcomingWeek,kind:'personal'},
+  {id:'today-unparsed',title:t('Persönliches Datum klären'),short:t('Datum klären'),items:plan.unparsed,kind:'unparsed'},
+  {id:'today-undated',title:t('Nächster Schritt ohne Termin'),short:t('Ohne Termin'),items:plan.undated,kind:'undated'},
+  {id:'today-later',title:t('Spätere Wiedervorlagen'),short:t('Spätere Termine'),items:plan.upcoming.filter(item=>item.days>7),kind:'personal',folded:true},
+  {id:'today-later-deadlines',title:t('Spätere Bewerbungsfristen'),short:t('Spätere Fristen'),items:plan.laterDeadlines,kind:'deadline',folded:true,note:t('In mehr als 14 Tagen laut Quelle.')},
+  {id:'today-context-deadlines',title:t('Fristen bei Bewerbung oder „Passt nicht“'),short:t('Weitere Fristen'),items:plan.contextDeadlines,kind:'deadline',folded:true,note:t('Deine persönlichen Wiedervorlagen bleiben im Plan.')},
+  {id:'today-expired',title:t('Vergangene Fristen prüfen'),short:t('Vergangene Fristen'),items:plan.expiredDeadlines,kind:'deadline',folded:true,note:t('Ob die Stelle noch offen ist, zeigt die aktuelle Anzeige.')}
  ].filter(group=>group.items.length);
  const noActiveGroups=groups.every(group=>group.folded);
+ const deadlineGroup=groups.find(group=>group.id==='today-deadlines');
+ const coverage=deadlineCoverage(plan,state.jobs.length,deadlineGroup||noActiveGroups);
+ if(deadlineGroup)deadlineGroup.coverage=coverage;
  if(noActiveGroups){
   const quiet=el('div',undefined,'today-quiet');
   const status=el('div',undefined,'today-checks');
   const personal=el('section',undefined,'today-personal-context');
-  personal.append(el('h2',L('Wiedervorlagen','Follow-ups')),el('p',L('Heute ist nichts fällig.','Nothing is due today.')));
-  status.append(personal,renderDeadlineContext(coverage||L('Heute und in den nächsten 14 Tagen ist keine Frist belegt.','No deadlines are documented for today or the next 14 days.')));
+  personal.append(el('h2',t('Wiedervorlagen')),el('p',t('Heute ist nichts fällig.')));
+  status.append(personal,renderDeadlineContext(coverage));
   quiet.append(status);
   const recent=!groups.length&&!pending&&!unclear?recentJobsForPlanning(state.jobs,today):null;
   const actions=el('div',undefined,'dashboard-actions');
-  const collection=dashboardButton(L('Alle Stellen ansehen','View all jobs'),()=>openDashboardCollection(),pending||recent?'':'primary');
+  const collection=dashboardButton(t('Alle Stellen ansehen'),()=>openDashboardCollection(),pending||recent?'':'primary');
   collection.id='today-collection';
   actions.append(collection);
-  if(state.jobs.some(isFavorite))actions.append(dashboardButton(L('Merkliste öffnen','Open saved jobs'),()=>openDashboardCollection('viewer-stars-filter','yes')));
+  if(state.jobs.some(isFavorite))actions.append(dashboardButton(t('Merkliste öffnen'),()=>openDashboardCollection('viewer-stars-filter','yes')));
   if(pending){
    const work=el('section',undefined,'today-pending-review');
    review.classList.add('primary');
    actions.prepend(review);
-   work.append(el('h2',L('Offene Recherchevorschläge','Pending research proposals')),actions);
+   work.append(el('h2',t('Offene Recherchevorschläge')),actions);
    quiet.append(work);
   }else if(recent){
    recent.querySelector('.recent-header').append(actions);
@@ -3303,93 +4242,416 @@ function renderToday(saved){
   else if(upcoming&&['today-deadlines','today-week'].includes(group.id))upcoming.append(section);
   else host.append(section);
   if(jumpCount>1&&index<jumpCount){
-   const jump=dashboardButton(undefined,()=>{
-    if(group.folded)section.open=true;
-    const heading=section.querySelector('h2');
-    heading.tabIndex=-1;
-    heading.focus({preventScroll:true});
-    revealInView(heading,{block:'start'});
-   },'agenda-jump');
+   const jump=dashboardButton(undefined,()=>focusAgendaGroup(group.id),'agenda-jump');
    jump.setAttribute('aria-controls',group.id);
-   jump.append(el('span',group.short),el('span',CockpitLocale.number(group.items.length),'agenda-jump-count'));
-   uiAttr(jump,'aria-label',group.items.length===1?L('{0} · 1 Eintrag','{0} · 1 item',group.short):L('{0} · {1} Einträge','{0} · {1} items',group.short,CockpitLocale.number(group.items.length)));
+   jump.append(el('span',group.short),el('span',String(group.items.length),'agenda-jump-count'));
+   jump.setAttribute('aria-label',`${group.short} · ${group.items.length} ${group.items.length===1?t('Eintrag'):t('Einträge')}`);
    summary.append(jump);
   }
  }
  if(morePlanning.childElementCount)host.append(morePlanning);
  if(coverage&&!noActiveGroups&&!plan.deadlines.length)host.append(renderDeadlineContext(coverage));
 }
-let manualConfirmed=[],manualSaveUncertain=false;
+let manualConfirmed=[],manualSaveUncertain=false,manualReceiptReceived=false;
+let manualId=null,manualSubmitted=null;
+function newLocalId(prefix){
+ const bytes=window.crypto.getRandomValues(new Uint8Array(8));
+ return prefix+'-'+Array.from(bytes,byte=>byte.toString(16).padStart(2,'0')).join('').toUpperCase();
+}
 const manualForm=$('new-form'),manualStatus=$('manual-save-state'),manualCopy=$('manual-copy'),manualDate=$('manual-followup');
+const manualDates=[...manualForm.querySelectorAll('input[type=date]')];
+const manualDeadlineFields=[...$('manual-deadline').querySelectorAll('input,textarea')];
+// Each pasted row becomes an ordinary manual capture. Only an explicit save
+// with a checked receipt, a successful readback or a skip can advance it.
+let tableQueue=null;
+function endTable(){
+ tableQueue=null;
+ $('table-progress').hidden=true;
+ $('table-skip').hidden=true;
+ $('cancel-manual').textContent=t('Abbrechen');
+ $('table-count').textContent='';$('table-row').textContent='';
+}
+function tableSummary(){
+ return t`Angelegt: ${tableQueue.saved} · Übersprungen: ${tableQueue.skipped}`;
+}
+function showTableRow(receipt=''){
+ resetManualForm();
+ const entry=tableQueue.rows[0];
+ for(const [key,value] of Object.entries(entry.fields)){
+  const field=manualForm.elements.namedItem(key);
+  field.value=value;
+  const section=field.closest('details');
+  if(section)section.open=true;
+ }
+ $('table-progress').hidden=false;
+ $('table-skip').hidden=false;
+ $('cancel-manual').textContent=t('Tabelle beenden');
+ $('table-row').textContent=t`Tabellenzeile ${entry.number} · Stelle ${tableQueue.saved+tableQueue.skipped+1} von ${tableQueue.total}`;
+ $('table-count').textContent=receipt?receipt+' · '+tableSummary():tableSummary();
+ markManualEdit();
+ message('');
+ restoreDocumentScroll(0);
+ // A second Enter after saving must not create the next job.
+ $('table-row').focus({preventScroll:true});
+ revealInView($('table-row'));
+}
+function advanceTable(saved){
+ if(!tableQueue)return false;
+ const entry=tableQueue.rows[0];
+ const receipt=saved?t`Zeile ${entry.number} gespeichert`:t`Zeile ${entry.number} übersprungen`;
+ tableQueue[saved?'saved':'skipped']++;
+ tableQueue.rows.shift();
+ if(tableQueue.rows.length){showTableRow(receipt);return true;}
+ message(t('Tabelle abgeschlossen. ')+tableSummary(),'status');
+ endTable();resetManualForm();dirty=false;
+ return false;
+}
+function mayEndTableForEditor(){
+ return !tableQueue||tableQueue.rows.length===1||
+  window.confirm(t('Zum Editor wechseln und die übrigen Tabellenzeilen verwerfen? Bereits gespeicherte Stellen bleiben erhalten.'));
+}
+window.CockpitCapture?.bindPicker({
+ get:$,labels:{...labels,...personalLabels,title:t('Stellentitel'),url:t('Link zur Anzeige')},
+ open:()=>!busy&&!tableQueue&&!manualSaveUncertain&&manualFormEmpty(),
+ ready(rows){
+  tableQueue={rows,total:rows.length,saved:0,skipped:0};
+  showTableRow();
+ }
+});
+$('table-skip').addEventListener('click',()=>{
+ if(busy||!tableQueue||manualSaveUncertain)return;
+ if(!window.confirm(t('Diese Tabellenzeile und deine Eingaben dazu überspringen?')))return;
+ if(!advanceTable(false))manualForm.elements.employer.focus();
+});
+function unfinishedDates(){return manualDates.filter(field=>field.validity.badInput);}
+function syncCaptureFields(){
+ const {application_status,applied_on}=manualForm.elements;
+ application_status.placeholder=applied_on.value?t('Kein Status'):t('Gesammelt');
+ const hint=futureApplicationHint(applied_on.value);
+ if($('manual-applied-hint').textContent!==hint)$('manual-applied-hint').textContent=hint;
+ const required=manualDeadlineFields.some(field=>field.value.trim()||field.validity.badInput);
+ for(const field of manualDeadlineFields)field.required=required;
+ const {url,deadline_source_url}=manualForm.elements;
+ $('use-listing-link').hidden=!!deadline_source_url.value||!url.value||!url.validity.valid;
+}
+$('use-listing-link').addEventListener('click',()=>{
+ const {url,deadline_source_url}=manualForm.elements;
+ if(!deadline_source_url.value&&url.value&&url.validity.valid){
+  deadline_source_url.value=url.value;
+  markManualEdit();
+  deadline_source_url.focus();
+ }
+});
 const manualSections=[...manualForm.querySelectorAll('.manual-option')].map(section=>{
  const caption=section.querySelector('summary small');
- return {section,caption,prompt:CockpitLocale.original(caption),fields:[...section.querySelectorAll('input,textarea')]};
+ return {section,caption,prompt:caption.textContent,fields:[...section.querySelectorAll('input,textarea')]};
 });
 manualCopy.append(editorCopyButton('manual',()=>{
  const fields=Object.fromEntries(new FormData(manualForm));
  const snapshot={save_unconfirmed:manualSaveUncertain,fields};
- if(manualDate.validity.badInput){
-  // The browser exposes an empty value for an unfinished native date.
-  delete fields.followup_on;
-  snapshot.incomplete_calendar_fields=['followup_on'];
- }
- return snapshot;
+ if(manualSaveUncertain)snapshot.requested_id=manualId;
+ return copyWithDates(snapshot,unfinishedDates().map(field=>field.name));
 }));
+function manualFormEmpty(){
+ return !unfinishedDates().length&&![...new FormData(manualForm).values()].some(value=>value!=='');
+}
 function syncManualCopy(){
- const hasValues=[...new FormData(manualForm).values()].some(value=>value!=='');
- manualCopy.hidden=!(hasValues||manualDate.validity.badInput||manualSaveUncertain);
+ manualCopy.hidden=manualFormEmpty()&&!manualSaveUncertain;
+ $('table-open').hidden=!!tableQueue||!manualCopy.hidden;
+ $('table-skip').disabled=manualSaveUncertain;
 }
 function syncManualSummary({section,caption,prompt,fields}){
  let summary=prompt;
  if(!section.open){
   const entries=fields.filter(field=>field.value!=='').length;
   const values=[];
-  if(entries)values.push(entries===1?L('1 Angabe','1 entry'):L('{0} Angaben','{0} entries',CockpitLocale.number(entries)));
+  if(entries)values.push(entries===1?t('1 Angabe'):t`${entries} Angaben`);
   if(fields.includes(manualDate)){
-   if(!manualDate.validity.valid)values.push(L('Wiedervorlage prüfen','Check follow-up date'));
-   else if(manualDate.value)values.push(L('Wiedervorlage {0}','Follow-up {0}',catalogDate(manualDate.value)));
+   const applied=manualForm.elements.applied_on;
+   if(!applied.validity.valid)values.push(t('Bewerbungsdatum prüfen'));
+   else if(applied.value)values.push(applicationText({applied_on:applied.value}));
+   if(!manualDate.validity.valid)values.push(t('Wiedervorlage prüfen'));
+   else if(manualDate.value)values.push(t('Wiedervorlage ')+catalogDate(manualDate.value));
   }
-  if(values.length)summary=CockpitLocale.join(values);
+  if(fields.includes(manualForm.elements.deadline_on)){
+   if(fields.some(field=>!field.validity.valid))values.push(t('Frist ergänzen'));
+   else if(manualForm.elements.deadline_on.value)values.push(catalogDate(manualForm.elements.deadline_on.value));
+  }
+  if(values.length)summary=values.join(' · ');
  }
- uiText(caption,summary);
+ if(caption.textContent!==summary)caption.textContent=summary;
 }
 for(const option of manualSections)option.section.addEventListener('toggle',()=>syncManualSummary(option));
-function manualUncertaintyMessage(){return L('Speichern nicht bestätigt. Die Stelle kann bereits gespeichert sein. Eigene Eingaben sichern; über „Heute“ den Stand neu laden und die Stellenliste prüfen, bevor du erneut anlegst.','The save could not be confirmed. The job may already have been saved. Keep a copy of your entries, refresh from Today, and check the job list before creating the job again.');}
+function manualUncertaintyMessage(){
+ if(manualReceiptReceived)return t('Stelle gespeichert. Prüfe den gespeicherten Stand, um mit der Tabelle fortzufahren.');
+ return t('Speichern nicht bestätigt. Die Stelle kann bereits gespeichert sein. Prüfe den Stand direkt hier. Deine Eingaben bleiben erhalten.');
+}
 function setManualStatus(text='',kind=''){
- uiText(manualStatus,text);
+ manualStatus.textContent=text;
  manualStatus.dataset.kind=kind;
 }
-function resetManualWarning(){manualConfirmed=[];$('duplicate-warning').hidden=true;$('duplicate-warning').replaceChildren();uiText($('create-manual'),L('Stelle anlegen','Create job'));}
+function resetManualWarning(){
+ manualConfirmed=[];
+ $('duplicate-warning').hidden=true;
+ $('duplicate-warning').replaceChildren();
+ $('create-manual').hidden=false;
+ $('create-manual').classList.add('primary');
+ $('create-manual').textContent=tableQueue?.rows.length>1?t('Anlegen und weiter'):t('Stelle anlegen');
+}
 function resetManualForm(){
  manualForm.reset();
+ syncCaptureFields();
  for(const option of manualSections){
   option.section.open=false;
   syncManualSummary(option);
  }
- manualSaveUncertain=false;
+ manualSaveUncertain=false;manualReceiptReceived=false;
+ manualId=null;manualSubmitted=null;
+ $('manual-recovery').hidden=true;$('manual-differences').replaceChildren();
  $('create-manual').disabled=busy;
  resetManualWarning();
  setManualStatus();
  syncManualCopy();
 }
+async function readMatchedJob(id,expectedVersion){
+ const controls=[...manualForm.querySelectorAll('input,textarea,select,button')],disabled=controls.map(x=>x.disabled);
+ busy=true;controls.forEach(x=>x.disabled=true);
+ try{
+  await load();
+  const job=state.jobs.find(row=>row.id===id);
+  if(!job)throw Error(t('Stelle ist im aktuellen Bestand nicht auffindbar'));
+  if(expectedVersion!==undefined&&expectedVersion!==job.research_version){
+   resetManualWarning();
+   setManualStatus(t('Die bestehende Stelle wurde geändert. Prüfe den Vergleich erneut. Deine Eingaben bleiben erhalten.'),'warning');
+   return;
+  }
+  return job;
+ }
+ catch(error){
+  const problem=t('Bestehende Stelle konnte nicht geöffnet werden. Deine Eingaben bleiben erhalten: ')+error.message;
+  setManualStatus(problem,'warning');message(problem);
+ }
+ finally{busy=false;controls.forEach((x,i)=>x.disabled=disabled[i]);}
+}
+async function openExistingJob(id){
+ detailOrigin=null;selected=id;dirty=false;
+ await switchView('jobs');renderList();renderDetail();revealDetail();
+}
 async function openDuplicate(id){
  if(busy||!mayLeave())return;
- const controls=[...manualForm.querySelectorAll('input,textarea,select,button')],disabled=controls.map(x=>x.disabled);
- busy=true;controls.forEach(x=>x.disabled=true);let found=false;
- try{await load();if(!state.jobs.some(job=>job.id===id))throw newUiError(L('Stelle ist im aktuellen Bestand nicht auffindbar','The job is missing from the current workspace'));found=true;detailOrigin=null;selected=id;dirty=false;}
- catch(error){message(L('Bestehende Stelle konnte nicht geöffnet werden. Deine Eingaben bleiben erhalten: {0}', 'Could not open the existing job. Your entries are still here: {0}',localizedError(error)));}
- finally{busy=false;controls.forEach((x,i)=>x.disabled=disabled[i]);}
- if(found){await switchView('jobs');renderList();renderDetail();revealDetail();}
+ if(await readMatchedJob(id))await openExistingJob(id);
 }
-async function openNewJob(){if(busy||!mayLeave())return;dirty=false;resetManualForm();if(await switchView('new')){
- const employer=manualForm.elements.employer;
- employer.focus({preventScroll:true});revealInView(employer);
-}}
+function remainingCaptureFields(fields,job){
+ return Object.keys(fields).filter(key=>fields[key].trim()&&
+  (['notes','next_step'].includes(key)?fields[key]:fields[key].trim())!==(job.personal[key]??job.research[key]));
+}
+function personalCaptureAction(job,fields){
+ const changed=remainingCaptureFields(fields,job).filter(key=>Object.hasOwn(personalLabels,key));
+ if(!changed.length||!completePersonalBase(job))return null;
+ const label=changed.length===1&&changed[0]==='notes'?t('Notiz abgleichen'):t('Persönliche Angaben prüfen');
+ return dashboardButton(label,async()=>{
+  if(busy)return;
+  const fresh=await readMatchedJob(job.id,job.research_version);
+  if(!fresh)return;
+  const remaining=remainingCaptureFields(fields,fresh);
+  const keys=remaining.filter(key=>Object.hasOwn(personalLabels,key));
+  const omitted=remaining.filter(key=>!keys.includes(key));
+  const local=Object.fromEntries(keys.map(key=>[key,['notes','next_step'].includes(key)?fields[key]:fields[key].trim()]));
+  const context=personalConflictContext(fresh);
+  if(local.notes&&fresh.personal.notes?.trim()){
+   local.notes=fresh.personal.notes+'\n\n'+local.notes;
+   context.localLabels={notes:t('Gespeicherte Notiz mit deinem Zusatz')};
+   if(!language.withinTextLimit(local.notes)){
+    setManualStatus(t('Die Notizen wären länger als 50.000 Zeichen.'),'warning');return;
+   }
+  }
+  // Every personal field is an explicit choice, even when it would fill a blank.
+  // The target editor still owns its save, version check and interruption handling.
+  const selected=keys.length?await CockpitPersonal.chooseConflicts(context,keys,personalLabels,local,fresh.personal):{};
+  if(!selected)return;
+  if(omitted.length&&!window.confirm(t`Ohne diese Angaben zum Editor wechseln? Sie gehen beim Wechsel verloren: ${omitted.map(key=>labels[key]).join(' · ')}`))return;
+  const edits=Object.fromEntries(Object.entries(selected).filter(([key,value])=>value!==fresh.personal[key]));
+  if(!mayEndTableForEditor())return;
+  await openExistingJob(fresh.id);
+  if(!Object.keys(edits).length)return;
+  personalEditors.get($('detail').querySelector('form')).restore(edits,Object.hasOwn(edits,'notes')?'notes':'application');
+  message(t('Auswahl in den persönlichen Editor übernommen. Noch nicht gespeichert.'),'status');
+ },'match-personal');
+}
+// Preparing an edit is a read. Keep the original form mounted until the person
+// chooses to leave it, including any notes, reminder and unselected differences.
+async function prepareCaptureCorrection(match,fields,patch,origin){
+ if(busy||!origin.isConnected||!Object.keys(patch).length)return;
+ const job=await readMatchedJob(match.id,match.research_version);
+ if(!job){focusFinderTarget($('create-manual'));return;}
+ const dialog=el('dialog',undefined,'capture-correction');
+ dialog.setAttribute('aria-labelledby','capture-correction-title');
+ document.body.append(dialog);
+ const close=()=>{if(dialog.open)dialog.close();dialog.remove();dirty=true;};
+ const capture={dialog,edited:false,cancel(uncertain){
+  close();
+  if(uncertain){
+   resetManualWarning();
+   setManualStatus(t('Korrektur nicht bestätigt. Prüfe die bestehende Stelle vor einem neuen Versuch.'),'warning');
+   focusFinderTarget($('create-manual'));
+  }else focusFinderTarget(origin);
+ },savedWithoutRefresh(version){
+  close();resetManualWarning();message('');
+  $('create-manual').hidden=true;
+  const panel=$('duplicate-warning');
+  const refresh=dashboardButton(t('Stand neu laden'),async()=>{
+   if(busy||!refresh.isConnected)return;
+   const current=await readMatchedJob(job.id);
+   if(!current){focusFinderTarget(refresh);return;}
+   if(!knownVersion(current.research_version)||current.research_version<version){
+    setManualStatus(t('Die Stelle fehlt oder der Stand ist älter.'),'warning');return;
+   }
+   message('');setManualStatus();capture.finish(job.id);
+  },'refresh-match');
+  panel.hidden=false;
+  panel.append(el('p',t('Korrektur gespeichert. Die Anzeige konnte nicht aktualisiert werden. Deine Erfassung bleibt erhalten.')),refresh);
+  focusFinderTarget(refresh);
+ },finish(id){
+  close();
+  const updated=state.jobs.find(row=>row.id===id);
+  const remaining=remainingCaptureFields(fields,updated);
+  dirty=!!remaining.length||!!tableQueue;
+  resetManualWarning();
+  const panel=$('duplicate-warning');
+  panel.hidden=false;
+  panel.append(el('h3',t('Bestehende Stelle geprüft · ')+updated.research.title),
+   el('p',t('Keine zusätzliche Stelle angelegt. Persönliche Daten unverändert.')));
+  if(remaining.length)panel.append(el('p',t('Nur in deiner Erfassung · ')+remaining.map(key=>personalLabels[key]||labels[key]).join(' · ')));
+  const actions=el('div',undefined,'match-actions'),personal=personalCaptureAction(updated,fields);
+  if(personal){personal.classList.add('primary');actions.append(personal);}
+  actions.append(dashboardButton(t('Zur bestehenden Stelle'),()=>openDuplicate(id),personal?'':'primary'));
+  panel.append(actions);
+  $('create-manual').hidden=true;
+  focusFinderTarget(panel,{block:'center'});
+ }};
+ dialog.showModal();
+ renderCorrection(job,{patch,reason:'',review:false,url:job.research.url||'',checkedOn:'',
+  notice:t('Aus deiner Erfassung · ')+Object.keys(patch).filter(key=>!deadlineFields.includes(key)||key==='deadline_on').map(key=>labels[key]).join(' · ')+
+   t('. Noch nicht gespeichert. Deine vollständige Eingabe bleibt in der Erfassung.')},capture);
+}
+function showCaptureMatches(matches,fields){
+ const warning=$('duplicate-warning'),list=el('ul');
+ setManualStatus();
+ warning.replaceChildren(el('h3',t('Mögliche Dublette – noch nicht gespeichert')),el('p',manualConfirmed.length?
+  t('Beim separaten Speichern legst du eine zusätzliche Stelle an. Beide Einträge bleiben unabhängig.'):
+  t('Der Vergleich ist nicht mehr aktuell. Prüfe den Bestand vor dem Speichern erneut.')));
+ for(const match of matches){
+  const item=el('li'),job=matchingJob(match);
+  const actions=el('div',undefined,'match-actions');
+  const open=dashboardButton(t('Bestehende Stelle öffnen'),()=>openDuplicate(match.id));
+  if(job){
+   const choices=manualConfirmed.length&&knownVersion(match.research_version)?
+    CockpitResearch.captureChanges(fields,match,job.research):new Map();
+   const picked=new Set();
+   const prepare=dashboardButton(t('Auswahl als Korrektur prüfen'),()=>{
+    const patch=Object.assign({},...[...picked].map(key=>choices.get(key)));
+    prepareCaptureCorrection(match,fields,patch,prepare);
+   },'primary');
+   prepare.disabled=true;
+   function select({target}){
+    if(target.checked)picked.add(target.value);else picked.delete(target.value);
+    prepare.disabled=!picked.size;
+   }
+   const panel=researchViews.identity({job,match:{...match,update_fields:[...choices.keys()]},candidate:fields,
+    heading:t('Deine Eingabe'),open:matches.length===1,capture:true,select:choices.size?select:null});
+   const body=panel.querySelector('.identity-body');
+   body.prepend(el('p',match.reasons.map(reason=>t(reason)).join(' · '),'muted'));
+   if(choices.size){
+    const hint=el('p',t('Dieselbe Stelle? Wähle die neuen Angaben für eine Korrektur aus. Notizen und Planung bleiben in der Erfassung.'));
+    body.querySelector('.identity-columns').before(hint);
+    actions.append(prepare);
+   }
+   const personal=knownVersion(match.research_version)&&personalCaptureAction(job,fields);
+   if(personal)actions.append(personal);
+   actions.append(open);body.append(actions);item.append(panel);
+  }else item.append(el('p',[match.id,match.employer,match.title,...match.reasons.map(reason=>t(reason))].join(' · ')),open);
+  list.append(item);
+ }
+ warning.append(list);warning.hidden=false;
+ $('create-manual').classList.toggle('primary',!manualConfirmed.length);
+ $('create-manual').textContent=manualConfirmed.length?t('Trotz Warnung separat speichern'):t('Erneut prüfen');
+ warning.tabIndex=-1;focusFinderTarget(warning,{block:'start'});
+ message(t('Mögliche Dublette gefunden. Deine Eingaben bleiben erhalten.'));
+}
+async function openNewJob(){
+ if(busy||!mayLeave())return false;
+ dirty=false;endTable();resetManualForm();
+ if(!await switchView('new'))return false;
+ focusFinderTarget(manualForm.elements.employer);
+ return true;
+}
+function canPasteJobs(){
+ return $('new-view').hidden||(!tableQueue&&!manualSaveUncertain&&manualFormEmpty());
+}
+async function openTableCapture(){
+ if(busy||!canPasteJobs())return;
+ if($('new-view').hidden&&!await openNewJob())return;
+ closeSidebarMenu();
+ // Open the same picker and leave a visible way back if the dialog is cancelled.
+ focusFinderTarget($('table-open'));
+ $('table-open').click();
+}
 $('new-tab').addEventListener('click',openNewJob);
-function markManualEdit(){
+$('manual-check').addEventListener('click',async()=>{
+ if(busy||!manualSaveUncertain||!manualId)return;
+ const check=$('manual-check'),panel=$('manual-differences');
+ busy=true;check.disabled=true;panel.replaceChildren();message('');
+ let recovered;
+ try{
+  await load();
+  const job=state.jobs.find(row=>row.id===manualId);
+  if(!job){
+   if(manualReceiptReceived)throw Error(t('Die bestätigte Stelle fehlt im aktuellen Bestand.'));
+   // Keep the ID. Even a late first write cannot create a second job on retry.
+   manualSaveUncertain=false;
+   syncManualCopy();
+   $('manual-recovery').hidden=true;$('create-manual').disabled=false;
+   setManualStatus(t('Unter dieser ID ist keine Stelle gespeichert. Du kannst die Eingaben prüfen und erneut speichern.'));
+   resetManualWarning();$('create-manual').focus();return;
+  }
+  if(!completePersonalBase(job))throw Error(t('Die gespeicherten Angaben sind unvollständig.'));
+  if(unfinishedDates().length)throw Error(t('Bitte angefangene Datumsangaben vervollständigen oder leeren.'));
+  const current=Object.fromEntries(new FormData(manualForm));
+  const {edits,differences}=CockpitPersonal.reconcileCapture(manualSubmitted,current,job);
+  if(differences.length){
+   setManualStatus(t('Die Stelle existiert. Deine Eingaben weichen vom gespeicherten Stand ab. Änderungen im Formular sind nicht übernommen.'),'warning');
+   for(const {key,stored} of [...differences,...Object.keys(edits).map(key=>({key,stored:job.personal[key]}))]){
+    const line=el('div');
+    line.append(el('strong',(personalLabels[key]||labels[key])+t(' · gespeichert ')),researchViews.value(key,stored));
+    panel.append(line);
+   }
+   panel.append(dashboardButton(t('Gespeicherte Stelle öffnen'),()=>openDuplicate(job.id)));
+   revealInView($('manual-recovery'));
+   return;
+  }
+  recovered={job,edits};
+ }catch(error){setManualStatus(t('Abgleich nicht möglich. ')+error.message+t(' Deine Eingaben bleiben erhalten.'),'warning');}
+ finally{busy=false;check.disabled=false;}
+ if(!recovered)return;
+ const {job,edits}=recovered;
+ const fromTable=!!tableQueue;
+ if(Object.keys(edits).length&&!mayEndTableForEditor())return;
+ if(!Object.keys(edits).length&&advanceTable(true))return;
+ dirty=false;detailOrigin=null;selected=job.id;resetManualForm();
+ await switchView('jobs',{preserveMessage:fromTable});renderList();renderDetail();revealDetail();
+ if(Object.keys(edits).length){
+  personalEditors.get($('detail').querySelector('form')).restore(edits,Object.hasOwn(edits,'notes')?'notes':'application');
+  message(t('Stelle bestätigt. Spätere Änderungen stehen im Editor und sind noch nicht gespeichert.'));
+ }else if(!fromTable)message(t('Stelle bestätigt. Alle Eingaben sind gespeichert.'),'status');
+});
+function markManualEdit(event){
+ if(event?.target?.closest('#duplicate-warning'))return;
+ syncCaptureFields();
  dirty=true;
  resetManualWarning();
- if(!manualSaveUncertain)setManualStatus();
+ $('manual-differences').replaceChildren();
+ if(manualSaveUncertain)setManualStatus(manualUncertaintyMessage(),'warning');
+ else setManualStatus();
  syncManualCopy();
  manualSections.forEach(syncManualSummary);
 }
@@ -3397,60 +4659,75 @@ manualForm.addEventListener('input',markManualEdit);
 manualForm.addEventListener('invalid',event=>{
  const section=event.target.closest('details');
  if(section)section.open=true;
- if(manualDate.validity.badInput)markManualEdit();
+ if(unfinishedDates().length)markManualEdit();
 },true);
-manualDate.addEventListener('keyup',()=>{
+for(const dateField of manualDates)dateField.addEventListener('keyup',()=>{
  // A partially typed date can be invalid before the browser emits an input event.
- if(manualDate.validity.badInput)markManualEdit();
+ if(dateField.validity.badInput)markManualEdit();
  else syncManualCopy();
 });
 $('cancel-manual').addEventListener('click',async()=>{if(busy||!mayLeave())return;dirty=false;resetManualForm();await switchView('jobs');});
+// A fast local round trip can put the next row under the same pointer before
+// the second click. Ignore only the repeated click, preserving keyboard saves.
+$('create-manual').addEventListener('click',event=>{
+ if(tableQueue&&event.detail>1){
+  event.preventDefault();
+  focusFinderTarget($('table-row'));
+ }
+});
 manualForm.addEventListener('submit',async event=>{
  event.preventDefault();
- if(busy)return;
+ if(busy||$('create-manual').hidden)return;
  if(manualSaveUncertain){message(manualUncertaintyMessage());return;}
+ if(manualConfirmed.length&&!window.confirm(t('Eine zusätzliche, unabhängige Stelle anlegen? Die bestehende Stelle bleibt unverändert.')))return;
  const fields=Object.fromEntries(new FormData(manualForm));
  const controls=[...manualForm.querySelectorAll('input,textarea,select,button')],disabled=controls.map(control=>control.disabled);
  busy=true;controls.forEach(control=>{control.disabled=true;});
- setManualStatus(L('Stelle wird angelegt …','Creating job …'));
+ setManualStatus(t('Stelle wird angelegt …'));
  let created=false,loaded=false;
  try{
-  const result=await api('/api/manual',{fields,confirmed_duplicates:manualConfirmed,language:CockpitLocale.language});
-  if(result?.created!==true||!validReceiptId(result.id)||state.jobs.some(job=>job.id===result.id)){
-   throw newUiError(L('Die neue Stellen-ID konnte nicht bestätigt werden.','The new job ID could not be confirmed.'));
+  manualId??=newLocalId('LOCAL');
+  manualSubmitted=fields;
+  const result=await api('/api/manual',{language:language.code,local_id:manualId,fields,confirmed_duplicates:manualConfirmed.map(item=>item.id),
+   confirmed_versions:comparisonVersions(manualConfirmed)});
+  if(result?.created!==true||result.id!==manualId||state.jobs.some(job=>job.id===result.id)){
+   throw Error(t('Die neue Stellen-ID konnte nicht bestätigt werden.'));
   }
   created=true;dirty=false;detailOrigin=null;selected=result.id;
-  resetManualForm();
+  if(!tableQueue)resetManualForm();
   try{
-   await load();loaded=true;
-   message(L('Stelle angelegt.','Job created.'));
+   await reloadAfterWrite(result.id);
+   loaded=true;
+   message(t('Stelle angelegt.'),'status');
   }catch(error){
-   const status=L('Stelle {0} wurde gespeichert. Nur die Liste konnte nicht aktualisiert werden: {1}. Nicht erneut anlegen; über „Heute“ den Stand neu laden.', 'Job {0} was saved. The job list could not refresh: {1}. Refresh from Today to find the saved job.',result.id,localizedError(error));
-   setManualStatus(status,'warning');message(status);
+   const status=t`Stelle ${result.id} wurde gespeichert. Nur die Liste konnte nicht aktualisiert werden: ${error.message}. Nicht erneut anlegen; über „Heute“ den Stand neu laden.`;
+   if(tableQueue){
+    dirty=true;manualSaveUncertain=true;manualReceiptReceived=true;
+    $('manual-recovery').hidden=false;
+    setManualStatus(manualUncertaintyMessage(),'warning');
+   }else{setManualStatus(status,'warning');message(status);}
   }
  }catch(error){
   if(error.status===409&&Array.isArray(error.details?.duplicates)){
-   manualConfirmed=error.details.duplicates.map(d=>d.id);
-   const warning=$('duplicate-warning');setManualStatus();
-   warning.replaceChildren(el('h3',L('Mögliche Dublette – noch nicht gespeichert','Possible duplicate · not saved yet')),el('p',L('Bitte prüfen. Erneutes Speichern legt bewusst eine zusätzliche Stelle an; nichts wird zusammengeführt.','Review the match. Saving again creates a separate job and keeps both records.')));
-   const list=el('ul');
-   for(const d of error.details.duplicates){
-    const item=el('li',L('{0} · {1} · {2} ({3})','{0} · {1} · {2} ({3})',d.employer,d.title,d.id,CockpitLocale.join(d.reasons.map(serverMessage),', ')));
-    const open=el('button',L('Bestehende Stelle öffnen','Open existing job'));open.type='button';
-    open.addEventListener('click',()=>openDuplicate(d.id));item.append(open);list.append(item);
-   }
-   warning.append(list);warning.hidden=false;uiText($('create-manual'),L('Trotz Warnung separat speichern','Save as a separate job'));
-   message(L('Mögliche Dublette gefunden. Deine Eingaben bleiben erhalten.','Possible duplicate found. Your entries are still here.'));
-  }else if(definiteWriteRejection(error)){
-   setManualStatus(localizedError(error),'warning');message(localizedError(error));
+   const matches=error.details.duplicates;
+   manualConfirmed=await verifiedMatches(matches);
+   showCaptureMatches(matches,fields);
+  }else if(definiteWriteRejection(error)&&error.status!==409){
+   setManualStatus(error.message,'warning');
+   manualStatus.tabIndex=-1;focusFinderTarget(manualStatus);
   }else{
-   manualSaveUncertain=true;setManualStatus(manualUncertaintyMessage(),'warning');message(manualUncertaintyMessage());
+   manualSaveUncertain=true;
+   resetManualWarning();setManualStatus(manualUncertaintyMessage(),'warning');
+   $('manual-recovery').hidden=false;message('');
   }
  }finally{
   busy=false;controls.forEach((control,index)=>{control.disabled=disabled[index];});
   $('create-manual').disabled=manualSaveUncertain;
   syncManualCopy();
-  if(created&&loaded){await switchView('jobs',{preserveMessage:true});renderList();renderDetail();revealDetail();}
+  if(manualSaveUncertain)focusFinderTarget($('manual-check'));
+  if(created&&loaded&&!advanceTable(true)){
+   await switchView('jobs',{preserveMessage:true});renderList();renderDetail();revealDetail();
+  }
  }
 });
 function openPendingReview(){
@@ -3476,11 +4753,49 @@ $('today-tab').addEventListener('click',()=>switchView('today'));$('jobs-tab').a
  closeSidebarMenu();
  $('search').focus({preventScroll:true});revealInView($('search'));
 });$('proposals-tab').addEventListener('click',()=>switchView('proposals'));
-$('refresh-plan').addEventListener('click',async()=>{if(busy||!mayLeave())return;busy=true;try{await load();dirty=false;if(selected)renderDetail();message(L('Lokalen Arbeitsstand und Kalendertag neu geladen. Keine Quellenprüfung durchgeführt.','Refreshed the local workspace and calendar date. Source verification was not run.'));}catch(e){message(localizedError(e));}finally{busy=false;}});
+$('refresh-plan').addEventListener('click',async()=>{if(busy||!mayLeave())return;busy=true;try{await load();dirty=false;if(selected)renderDetail();message(t('Lokalen Arbeitsstand und Kalendertag neu geladen. Keine Quellenprüfung durchgeführt.'),'status');}catch(e){message(e.message);}finally{busy=false;}});
+// Returning to a tab after the weekend can leave Friday's agenda in memory.
+// Check the local server's calendar on return. Never replace a dialog, an
+// unresolved save or a different view if the person moved on during the read.
+let checkingDay=false;
+async function checkAgendaDay(){
+ const before=state;
+ const view=$('today-view').hidden?$('overview-view'):$('today-view');
+ const available=()=>state===before&&!document.hidden&&!document.body.dataset.startup&&
+  !view.hidden&&!document.querySelector('dialog[open]')&&!busy&&!dirty&&!workspace?.changed&&
+  !unconfirmedPersonal.size&&!uncertainResolutions.size&&!manualSaveUncertain&&!pendingSnippet;
+ if(checkingDay||!collectionCalendarDay()||!available())return;
+ checkingDay=true;
+ try{
+  const next=await api('/api/calendar');
+  if(!available()||(next.calendar_today===before.calendar_today&&next.calendar_timezone===before.calendar_timezone))return;
+  const fresh=await api('/api/state');
+  if(!available())return;
+  const active=view.contains(document.activeElement)?document.activeElement:null;
+  const jobId=active?.closest('[data-job-id]')?.dataset.jobId;
+  installState(fresh,agendaPosition());
+  if(active&&!active.isConnected){
+   if(view===$('today-view'))focusFinderTarget($('today-title'));
+   else focusFinderTarget((jobId&&applications.returnTarget(jobId,active.dataset.openField))||
+    (active.id&&$(active.id))||view.querySelector('h2'));
+  }
+ }catch(error){
+  if(workspace?.changed)message(workspace.warning);
+  else if(available())message(t('Der Kalendertag konnte nicht geprüft werden. Der angezeigte Stand bleibt erhalten. Bitte die Ansicht aktualisieren.'));
+ }finally{checkingDay=false;}
+}
+document.addEventListener('visibilitychange',checkAgendaDay);
+window.addEventListener('pageshow',event=>{if(event.persisted)checkAgendaDay();});
 function refreshListQuery(){
  limit=jobsPerPage;distributionLimit=8;renderList();
 }
 $('search').addEventListener('input',refreshListQuery);
+$('review-list-toggle')?.addEventListener('click',()=>{
+ if(busy||!reviewList)return;
+ reviewRoute=activeReviewList()?'':reviewListHash;
+ syncCollectionAddress();
+ refreshListQuery();
+});
 for(const facet of listFacets)mountFacetPicker(facet);
 function dismissOutsideFacetPicker(event){
  if(openFacetPicker&&!openFacetPicker.root.contains(event.target))closeFacetPicker();
@@ -3492,7 +4807,7 @@ for(const button of document.querySelectorAll('[data-quick-filter]')){
  const filter=quickListFilters[button.dataset.quickFilter];
  if(!filter)continue;
  button.addEventListener('click',()=>{
-  const toggleOff=button.dataset.quickFilter==='due'&&$(filter.id).value===filter.value;
+  const toggleOff=filter.toggle&&$(filter.id).value===filter.value;
   setListFacetValue(filter.id,toggleOff?'':filter.value);
   refreshListQuery();
  });
@@ -3512,19 +4827,17 @@ $('filter-panel').addEventListener('keydown',event=>{
 });
 $('reset-filters').addEventListener('click',()=>{clearListFilters();refreshListQuery();$('search').focus();});
 const listSortPreference='jobcockpit.collection.sort';
-const sortLabels=new Map([...$('sort').options].map(option=>[option.value,CockpitLocale.original(option)]));
-const reverseSortLabels={id:L('Katalogreihenfolge umgekehrt','Reverse catalog order'),title:L('Titel Z–A','Title Z–A'),employer:L('Unternehmen Z–A','Company Z–A'),priority:L('Priorität Z–A','Priority Z–A'),
- checked:L('Älteste Prüfung zuerst','Oldest review first'),added:L('Zuerst aufgenommen','Oldest added first'),followup:L('Späteste Wiedervorlage','Latest follow-up first')};
+const sortLabels=new Map([...$('sort').options].map(option=>[option.value,option.textContent]));
+const reverseSortLabels={id:t('Katalogreihenfolge umgekehrt'),title:t('Titel Z–A'),employer:t('Unternehmen Z–A'),priority:t('Priorität Z–A'),
+ checked:t('Älteste Prüfung zuerst'),added:t('Zuerst aufgenommen'),followup:t('Späteste Wiedervorlage'),deadline:t('Späteste Frist')};
 function syncSortDirection(){
  const order=$('sort').value;
- for(const option of $('sort').options)uiText(option,reverseListSort&&option.value===order?reverseSortLabels[order]:sortLabels.get(option.value));
+ for(const option of $('sort').options)option.textContent=reverseListSort&&option.value===order?reverseSortLabels[order]:sortLabels.get(option.value);
  const descending=['checked','added'].includes(order)!==reverseListSort;
  const button=$('sort-direction');
  button.textContent=descending?'↓':'↑';
- const label=descending?L('Sortierrichtung umkehren · derzeit absteigend','Reverse sort direction · currently descending'):
-  L('Sortierrichtung umkehren · derzeit aufsteigend','Reverse sort direction · currently ascending');
- uiAttr(button,'title',label);
- uiAttr(button,'aria-label',label);
+ button.title=t('Sortierrichtung umkehren · ')+(descending?t('derzeit absteigend'):t('derzeit aufsteigend'));
+ button.setAttribute('aria-label',button.title);
 }
 function saveListOrder(){
  const preference=$('sort').value+(reverseListSort?':reverse':'');
@@ -3545,7 +4858,7 @@ $('more').addEventListener('click',()=>{
  if(busy)return;
  const previous=limit;limit+=jobsPerPage;renderList();
  const firstNew=$('job-list').children[previous]?.querySelector('.job');
- firstNew?.focus({preventScroll:true});revealInView(firstNew);
+ revealInView(firstNew);firstNew?.focus({preventScroll:true});
 });
 // Intake keeps both input drafts during view changes. Only a confirmed stage consumes one.
 const intakeMaxBytes=1024*1024;
@@ -3568,23 +4881,23 @@ function updateIntakeControls(){
  const previewButton=$('intake-preview-button');
  $('intake-input-actions').hidden=!!intake.receipt;
  previewButton.disabled=locked||!hasInput;
- uiText(previewButton,intake.activity==='preview'?L('Vorschau wird erstellt …','Creating preview …'):L('Vorschau erstellen','Create preview'));
+ previewButton.textContent=intake.activity==='preview'?t('Vorschau wird erstellt …'):t('Vorschau erstellen');
  const stageButton=$('intake-stage-button');
  stageButton.disabled=locked||!intake.preview?.result.ready_to_stage;
- uiText(stageButton,intake.activity==='stage'?L('Vorschläge werden gespeichert …','Saving proposals …'):L('Vorschläge zur Prüfung speichern','Save proposals for review'));
+ stageButton.textContent=intake.activity==='stage'?t('Vorschläge werden gespeichert …'):t('Vorschläge zur Prüfung speichern');
  const recheckButton=$('intake-recheck-button');
  recheckButton.hidden=!intake.recovery;
  recheckButton.disabled=!!intake.activity;
- uiText(recheckButton,intake.activity==='recheck'?L('Gespeicherter Stand wird geprüft …','Checking saved workspace …'):L('Gespeicherten Stand prüfen','Check saved workspace'));
+ recheckButton.textContent=intake.activity==='recheck'?t('Gespeicherter Stand wird geprüft …'):t('Gespeicherten Stand prüfen');
  $('intake-review-button').hidden=!intake.receipt||!!intake.recovery;
  const importOpen=!$('proposal-import').hidden;
- uiText($('toggle-proposal-import'),importOpen?L('Import schließen','Close import'):intake.recovery?L('Importstatus prüfen','Check import status'):L('Vorschläge importieren','Import proposals'));
+ $('toggle-proposal-import').textContent=importOpen?t('Import schließen'):intake.recovery?t('Importstatus prüfen'):t('Vorschläge importieren');
 }
 function intakeStatus(text='',kind='info'){
  const status=$('intake-status');
  status.hidden=!text;
  status.dataset.kind=kind;
- uiText(status,text);
+ status.textContent=text;
 }
 function setProposalImportOpen(open){
  $('proposal-import').hidden=!open;
@@ -3608,7 +4921,7 @@ function intakeEdited(){
  const hadPreview=!!intake.preview;
  intake.receipt=null;
  clearIntakePreview();
- intakeStatus(hadPreview?L('Eingabe geändert. Erstelle eine neue Vorschau.','Input changed. Create a new preview.'):'');
+ intakeStatus(hadPreview?t('Eingabe geändert. Erstelle eine neue Vorschau.'):'');
  updateIntakeControls();
 }
 async function readIntakeInput(){
@@ -3618,52 +4931,77 @@ async function readIntakeInput(){
   text=$('intake-paste-text').value;
  }else{
   const file=intakeFile();
-  if(!file)throw newUiError(L('Wähle eine Datei oder füge Vorschlagsdaten ein.','Choose a file or paste proposal data.'));
+  if(!file)throw Error(t('Wähle eine Datei oder füge Vorschlagsdaten ein.'));
   format=file.name.match(/\.(csv|json)$/i)?.[1].toLowerCase();
-  if(!format)throw newUiError(L('Wähle eine CSV- oder JSON-Datei.','Choose a CSV or JSON file.'));
-  if(file.size>intakeMaxBytes)throw newUiError(L('Die Datei überschreitet 1 MiB.','The file exceeds 1 MiB.'));
+  if(!format)throw Error(t('Wähle eine CSV- oder JSON-Datei.'));
+  if(file.size>intakeMaxBytes)throw Error(t('Die Datei überschreitet 1 MiB.'));
   let bytes;
   try{bytes=await file.arrayBuffer();}
-  catch{throw newUiError(L('Die Datei ließ sich nicht lesen. Wähle sie erneut aus.','The file could not be read. Select it again.'));}
+  catch{throw Error(t('Die Datei ließ sich nicht lesen. Wähle sie erneut aus.'));}
   try{text=new TextDecoder('utf-8',{fatal:true}).decode(bytes);}
-  catch{throw newUiError(L('Die Datei lässt sich nicht als UTF-8 lesen. Speichere sie als UTF-8 und wähle sie erneut aus.','The file could not be read as UTF-8. Save it as UTF-8 and select it again.'));}
+  catch{throw Error(t('Die Datei lässt sich nicht als UTF-8 lesen. Speichere sie als UTF-8 und wähle sie erneut aus.'));}
  }
- if(!text.trim())throw newUiError(L('Füge Vorschlagsdaten ein oder wähle eine Datei mit Inhalt.','Paste proposal data or choose a file with content.'));
- if(new TextEncoder().encode(text).length>intakeMaxBytes)throw newUiError(L('Die Vorschlagsdaten überschreiten 1 MiB.','The proposal data exceeds 1 MiB.'));
+ if(!text.trim())throw Error(t('Füge Vorschlagsdaten ein oder wähle eine Datei mit Inhalt.'));
+ if(new TextEncoder().encode(text).length>intakeMaxBytes)throw Error(t('Die Vorschlagsdaten überschreiten 1 MiB.'));
  return {format,text};
 }
 function intakeWarnings(row){
- const warnings=row.issues.map(serverMessage);
- if(row.duplicate_ids?.length)warnings.push(L('Mögliche Dubletten im Bestand: {0}','Possible duplicates in saved jobs: {0}',row.duplicate_ids.join(', ')));
- if(row.pending_duplicate_ids?.length)warnings.push(L('Mögliche Dubletten in der Vorschlagsliste: {0}','Possible duplicates in the proposal queue: {0}',row.pending_duplicate_ids.join(', ')));
- if(row.batch_duplicate_ids?.length)warnings.push(L('Mögliche Dubletten in dieser Eingabe: {0}','Possible duplicates in this input: {0}',row.batch_duplicate_ids.join(', ')));
+ const warnings=row.issues.map(language.diagnostic);
+ for(const [label,ids,byId] of [
+  [t('Mögliche Dublette im Bestand'),row.duplicate_ids,row.duplicate_reasons],
+  [t('Mögliche Dublette mit offenem Vorschlag'),row.pending_duplicate_ids,row.pending_duplicate_reasons],
+  [t('Mögliche Dublette in dieser Eingabe'),row.batch_duplicate_ids,row.batch_duplicate_reasons],
+ ]){
+  if(ids?.length)warnings.push(label+': '+ids.map(id=>{
+   const reasons=byId?.[id];
+   return Array.isArray(reasons)&&reasons.length?id+' ('+reasons.map(reason=>t(reason)).join(', ')+')':id;
+  }).join(' · '));
+ }
  return warnings;
+}
+function previewMatches(row){
+ return (row.duplicate_ids||[]).map(id=>({id,reasons:row.duplicate_reasons?.[id]||[],research_version:row.duplicate_versions?.[id]}));
+}
+function previewNeedsRefresh(rows){
+ const versions=new Map(state.jobs.map(row=>[row.id,row.research_version]));
+ return rows.some(row=>knownVersion(row.current_version)&&versions.get(row.id)!==row.current_version||
+  previewMatches(row).some(match=>knownVersion(match.research_version)&&versions.get(match.id)!==match.research_version));
 }
 function intakeReviewEntry(row){
  const warnings=intakeWarnings(row);
- const reference=[row.id,L('Basisversion {0}','Base version {0}',row.base_version)];
- if(row.current_version)reference.push(L('Aktuelle Rechercheversion {0}','Current research version {0}',row.current_version));
+ const job=state.jobs.find(item=>item.id===row.id);
+ const badge=row.issues.length?t('Konflikt'):warnings.length?t('Mögliche Dublette'):'';
+ if(job&&row.base_version&&!row.issues.length)warnings.push(...CockpitResearch.earlierChecks(job.research,row.staged_patch,row.sources));
+ const candidate={...job?.research,...row.staged_patch};
+ const reference=[row.id,t('Basisversion ')+row.base_version];
+ if(row.current_version)reference.push(t('Aktuelle Rechercheversion ')+row.current_version);
+ if(row.version_only)reference.push(t('Nur ID und Version verglichen'));
+ else if(row.version_only===false&&row.base_version>0&&!row.issues.length)reference.push(t('Recherchebasis stimmt überein'));
  return {
-  title:row.title||row.id,employer:row.employer,reference,warnings,fields:row.changes,
-  kind:row.base_version===0?L('Neue Stelle','New job'):L('Änderung','Change'),
+  title:row.title||row.id,employer:row.employer,reference,warnings,fields:row.changes,job,candidate,
+  duplicateMatches:previewMatches(row),
+  kind:row.base_version===0?t('Neue Stelle'):t('Änderung'),
   fresh:row.base_version===0&&!row.current_version,sources:row.sources,rationale:row.rationale,
-  badge:row.issues.length?L('Konflikt','Conflict'):warnings.length?L('Mögliche Dublette','Possible duplicate'):''
+  badge:badge||(warnings.length?t('Prüftage vergleichen'):'')
  };
 }
 function renderIntakePreview(result){
  const rows=$('intake-preview-rows');
- const warningCount=result.rows.filter(row=>intakeWarnings(row).length).length;
+ const entries=result.rows.map(intakeReviewEntry);
+ const warningCount=entries.filter(entry=>entry.warnings.length).length;
  const count=result.rows.length;
- const description=count===1?L('1 Vorschlag','1 proposal'):L('{0} Vorschläge','{0} proposals',CockpitLocale.number(count));
+ const description=count+(count===1?t(' Vorschlag'):t(' Vorschläge'));
  const hint=result.ready_to_stage
-  ?(warningCount?L('Prüfe die Dublettenhinweise.','Review the possible duplicates.'):L('Zur Prüfung in der Vorschlagsliste speichern.','Save to the proposal queue for review.'))
-  :L('Prüfe die Konflikte und ändere die Eingabe.','Review the conflicts and edit the input.');
- const details=warningCount?L('{0} · {1} mit Hinweisen','{0} · {1} with warnings',description,CockpitLocale.number(warningCount)):description;
- uiText($('intake-preview-summary'),L('{0}. {1}','{0}. {1}',details,hint));
- uiText($('intake-preview-source'),intakeMode()==='file'?intakeFile()?.name||'':
-  L('Eingefügter {0}-Text','Pasted {0} text',$('intake-paste-format').value.toUpperCase()));
- rows.replaceChildren(...result.rows.map((row,index)=>
-  reviewRow(intakeReviewEntry(row),'intake-row',origin=>openProposalReview(result.rows,index,intakeReviewEntry,L('Vorschau','Preview'),origin))));
+  ?(warningCount?t('Prüfe die Hinweise zu den Vorschlägen.'):t('Zur Prüfung in der Vorschlagsliste speichern.'))
+  :t('Prüfe die Konflikte und ändere die Eingabe.');
+ $('intake-preview-summary').textContent=description+(warningCount?' · '+warningCount+t(' mit Hinweisen'):'')+'. '+hint;
+ if(result.rows.some(row=>row.version_only)){
+  $('intake-preview-summary').append(' ',el('strong',t('JSON 1 prüft nur ID und Version. Vergleiche die Stellen mit der ursprünglichen Arbeitsdatei.')));
+ }
+ $('intake-preview-source').textContent=intakeMode()==='file'?intakeFile()?.name||'':
+  t('Eingefügter ')+$('intake-paste-format').value.toUpperCase()+t('-Text');
+ rows.replaceChildren(...entries.map((entry,index)=>
+  reviewRow(entry,'intake-row',origin=>openProposalReview(result.rows,index,intakeReviewEntry,t('Vorschau'),origin))));
  $('intake-stage-actions').hidden=!result.ready_to_stage;
  $('intake-preview').hidden=false;
 }
@@ -3674,7 +5012,7 @@ async function previewIntake(){
  intake.activity='preview';
  intake.receipt=null;
  clearIntakePreview();
- intakeStatus(L('Vorschau wird erstellt …','Creating preview …'));
+ intakeStatus(t('Vorschau wird erstellt …'));
  updateIntakeControls();
  let focus='intake-status',reading=true;
  try{
@@ -3684,7 +5022,15 @@ async function previewIntake(){
   if(revision!==intake.revision)return;
   if(!Array.isArray(result?.rows)||!result.rows.length||
      (result.ready_to_stage&&(!result.preview_token||!Number.isInteger(result.proposal_id_floor)))){
-   throw newUiError(L('Die Vorschau konnte nicht gelesen werden. Erstelle sie erneut.','The preview could not be read. Create it again.'));
+   throw Error(t('Die Vorschau konnte nicht gelesen werden. Erstelle sie erneut.'));
+  }
+  if(previewNeedsRefresh(result.rows)){
+   await load();
+   if(revision!==intake.revision)return;
+   if(previewNeedsRefresh(result.rows)){
+    intakeStatus(t('Die Stellendaten haben sich inzwischen geändert. Bitte die Vorschau erneut erstellen.'),'warning');
+    return;
+   }
   }
   renderIntakePreview(result);
   intake.preview={result,payload,path,revision,mode};
@@ -3692,7 +5038,7 @@ async function previewIntake(){
   focus='intake-preview-title';
  }catch(error){
   if(revision===intake.revision){
-   const reason=reading||error.details?.error||error.uiMessage?localizedError(error):L('Vorschau konnte nicht geladen werden. Versuche es erneut.','The preview could not be loaded. Try again.');
+   const reason=reading||error.details?.error?error.message:t('Vorschau konnte nicht geladen werden. Versuche es erneut.');
    intakeStatus(reason,'warning');
   }
  }finally{
@@ -3708,7 +5054,7 @@ function sameIntakeFields(expected,actual){
 }
 function inspectIntakeQueue(attempt,snapshot){
  if(!attempt.path||snapshot?.active_database?.path!==attempt.path||!Array.isArray(snapshot.proposals)){
-  throw newUiError(L('Die aktive Arbeitsdatei konnte nicht bestätigt werden.','The active workspace file could not be confirmed.'));
+  throw Error(t('Die aktive Arbeitsdatei konnte nicht bestätigt werden.'));
  }
  const {rows,proposal_id_floor:floor}=attempt.result;
  const found=rows.map((row,index)=>snapshot.proposals.filter(record=>
@@ -3730,8 +5076,8 @@ function reportIntakeReceipt(attempt,ids){
  intake.recovery=null;
  intake.receipt={ids,path:attempt.path};
  clearIntakePreview();
- intakeStatus(ids.length===1?L('1 Vorschlag wurde zur Prüfung gespeichert.','1 proposal was saved for review.'):
-  L('{0} Vorschläge wurden zur Prüfung gespeichert.','{0} proposals were saved for review.',CockpitLocale.number(ids.length)),'success');
+ const plural=ids.length!==1;
+ intakeStatus(ids.length+' '+(plural?t('Vorschläge wurden'):t('Vorschlag wurde'))+t(' zur Prüfung gespeichert.'),'success');
 }
 async function reloadIntakeQueue(attempt){
  const snapshot=await api('/api/state');
@@ -3744,35 +5090,34 @@ async function stageIntake(){
  if(busy||!attempt?.result.ready_to_stage||intake.recovery||attempt.revision!==intake.revision)return;
  if(!attempt.path||state.active_database?.path!==attempt.path){
   clearIntakePreview();
-  intakeStatus(L('Die aktive Arbeitsdatei konnte nicht bestätigt werden. Lade den Stand über „Heute“ neu und erstelle eine neue Vorschau.','The active workspace file could not be confirmed. Refresh from Today and create a new preview.'),'warning');
+  intakeStatus(t('Die aktive Arbeitsdatei konnte nicht bestätigt werden. Lade den Stand über „Heute“ neu und erstelle eine neue Vorschau.'),'warning');
   updateIntakeControls();
   focusIntake('intake-status');
   return;
  }
  busy=true;
  intake.activity='stage';
- intakeStatus(L('Vorschläge werden gespeichert …','Saving proposals …'));
+ intakeStatus(t('Vorschläge werden gespeichert …'));
  updateIntakeControls();
  try{
   const result=await api('/api/intake/stage',{...attempt.payload,preview_token:attempt.result.preview_token});
   const ids=result?.proposal_ids;
   if(!Array.isArray(ids)||ids.length!==attempt.result.rows.length||new Set(ids).size!==ids.length||
-     ids.some(id=>!Number.isInteger(id)||id<=attempt.result.proposal_id_floor))throw newUiError(L('Unklare Bestätigung','Unclear confirmation'));
+     ids.some(id=>!Number.isInteger(id)||id<=attempt.result.proposal_id_floor))throw Error(t('Unklare Bestätigung'));
   attempt.ids=ids;
   const {ids:verified}=await reloadIntakeQueue(attempt);
-  if(!verified)throw newUiError(L('Vorschlagsliste noch nicht bestätigt','The proposal queue has not been confirmed yet'));
+  if(!verified)throw Error(t('Vorschlagsliste noch nicht bestätigt'));
   reportIntakeReceipt(attempt,verified);
  }catch(error){
   if(!attempt.ids&&definiteWriteRejection(error)){
    clearIntakePreview();
-   const followup=error.status===409?L('Erstelle eine neue Vorschau.','Create a new preview.'):'';
-   intakeStatus(CockpitLocale.join([localizedError(error),L('Eingabe bleibt erhalten.','Your input is still here.'),followup].filter(Boolean),' '),'warning');
+   intakeStatus(error.message+t(' Eingabe bleibt erhalten. ')+(error.status===409?t('Erstelle eine neue Vorschau.'):''),'warning');
   }else{
    intake.recovery=attempt;
    if(attempt.ids){
-    intakeStatus(L('Zur Prüfung gespeichert · Vorschlags-IDs: {0}. Die Liste konnte nicht bestätigt werden. Prüfe den gespeicherten Stand.', 'Saved for review · Proposal IDs: {0}. The queue could not be confirmed. Check the saved workspace.',attempt.ids.join(', ')),'warning');
+    intakeStatus(t('Zur Prüfung gespeichert · Vorschlags-IDs: ')+attempt.ids.join(', ')+t('. Die Liste konnte nicht bestätigt werden. Prüfe den gespeicherten Stand.'),'warning');
    }else{
-    intakeStatus(L('Speichern nicht bestätigt. Die Vorschläge können bereits gespeichert sein. Prüfe den gespeicherten Stand.','The save could not be confirmed. The proposals may already have been saved. Check the saved workspace.'),'warning');
+    intakeStatus(t('Speichern nicht bestätigt. Die Vorschläge können bereits gespeichert sein. Prüfe den gespeicherten Stand.'),'warning');
    }
    $('intake-stage-actions').hidden=true;
   }
@@ -3788,22 +5133,22 @@ async function recheckIntake(){
  if(busy||!attempt)return;
  busy=true;
  intake.activity='recheck';
- intakeStatus(L('Gespeicherter Stand wird geprüft …','Checking saved workspace …'));
+ intakeStatus(t('Gespeicherter Stand wird geprüft …'));
  updateIntakeControls();
  try{
   const {ids,hasMatch}=await reloadIntakeQueue(attempt);
   if(ids){
    reportIntakeReceipt(attempt,ids);
   }else if(hasMatch||attempt.ids){
-   intakeStatus(L('Speicherung weiterhin ungeklärt. In der geladenen Liste fehlt eine eindeutige Übereinstimmung. Deine Eingabe bleibt erhalten.','The save is still unconfirmed. The loaded queue has no unique match. Your input is still here.'),'warning');
+   intakeStatus(t('Speicherung weiterhin ungeklärt. In der geladenen Liste fehlt eine eindeutige Übereinstimmung. Deine Eingabe bleibt erhalten.'),'warning');
   }else{
    // Rechecking only reads. A new preview and explicit stage are required to write again.
    intake.recovery=null;
    clearIntakePreview();
-   intakeStatus(L('Im geladenen Stand fehlt ein passender Vorschlag. Erstelle eine neue Vorschau, um die Eingabe erneut zu prüfen.','No matching proposal was found in the loaded workspace. Create a new preview to review the input again.'));
+   intakeStatus(t('Im geladenen Stand fehlt ein passender Vorschlag. Erstelle eine neue Vorschau, um die Eingabe erneut zu prüfen.'));
   }
  }catch{
-  intakeStatus(L('Gespeicherter Stand derzeit nicht prüfbar. Prüfe die aktive Arbeitsdatei. Deine Eingabe bleibt erhalten.','The saved workspace is currently unavailable for verification. Check the active workspace file. Your input is still here.'),'warning');
+  intakeStatus(t('Gespeicherter Stand derzeit nicht prüfbar. Prüfe die aktive Arbeitsdatei. Deine Eingabe bleibt erhalten.'),'warning');
  }finally{
   busy=false;
   intake.activity=null;
@@ -3836,7 +5181,7 @@ $('intake-review-button').addEventListener('click',()=>{
  const receipt=intake.receipt;
  if(busy||!receipt)return;
  if(state.active_database?.path!==receipt.path){
-  intakeStatus(L('Die Vorschläge sind in einer anderen Arbeitsdatei gespeichert. Öffne diese Arbeitsdatei, um sie zu prüfen.','The proposals were saved in a different workspace file. Open that file to review them.'),'warning');
+  intakeStatus(t('Die Vorschläge sind in einer anderen Arbeitsdatei gespeichert. Öffne diese Arbeitsdatei, um sie zu prüfen.'),'warning');
   focusIntake('intake-status');
   return;
  }
@@ -3856,27 +5201,72 @@ $('intake-review-button').addEventListener('click',()=>{
 });
 updateIntakeControls();
 window.addEventListener('beforeunload',e=>{
- if(dirty||$('intake-paste-text').value.trim()||intake.activity==='stage'||intake.recovery){
+ if(dirty||tableQueue||$('table-text').value||$('intake-paste-text').value.trim()||intake.activity==='stage'||intake.recovery){
   e.preventDefault();
   e.returnValue='';
  }
 });
+// A language change restarts the interface. Don't throw away a form, an
+// unresolved write or an import preview. Never put job IDs or data in URLs.
+const languageReturnKey='jobcockpit.language-return';
+$('switch-language').addEventListener('click',()=>{
+ if(busy||dirty||tableQueue||$('table-text').value||workspace?.changed||manualSaveUncertain||pendingSnippet||unconfirmedPersonal.size||
+    uncertainResolutions.size||intake.activity||intake.recovery||intakeFile()||$('intake-paste-text').value.trim()){
+  closeSidebarMenu();
+  message(busy?t('Bitte zuerst die laufende Aktion abschließen.'):
+   t('Vor dem Sprachwechsel Änderungen speichern oder prüfen und offene Eingaben abschließen.'),'warning',{transient:true});
+  $('message').tabIndex=-1;
+  focusFinderTarget($('message'));
+  return;
+ }
+ const view=document.querySelector('#workspace-navigation [aria-pressed=true]')?.id.replace(/-tab$/,'');
+ const job=view==='jobs'&&collectionDetailOpen?selected:null;
+ const overview=view==='overview'?applications.options():undefined;
+ try{
+  sessionStorage.setItem(languageReturnKey,JSON.stringify({view,job,overview,task:activeDetailTask,database:storageScope()}));
+ }catch{/* With tab storage blocked the new language still opens. */}
+ language.switchLanguage();
+});
+async function restoreLanguageView(){
+ let previous;
+ try{
+  const raw=sessionStorage.getItem(languageReturnKey);
+  sessionStorage.removeItem(languageReturnKey);
+  previous=JSON.parse(raw);
+ }catch{return;}
+ if(!previous||previous.database!==storageScope())return;
+ if(previous.view==='jobs'&&previous.job){
+  if(!state.jobs.some(job=>job.id===previous.job))return;
+  await openFinderJob(previous.job);
+  if(Object.hasOwn(detailTaskLabels,previous.task))openDetailTask(previous.task);
+ }else if(['new','overview','proposals','backup','snippets'].includes(previous.view)){
+  await openFinderDestination(previous.view);
+  if(previous.view==='overview')applications.restore(previous.overview);
+ }
+}
 startWorkspace();
 
 async function startWorkspace(){
  const retry=$('startup-retry'),nav=document.querySelector('.app-sidebar nav');
  const isRetry=document.body.dataset.startup==='error';
  busy=true;
+ $('startup-reload').hidden=true;
  retry.disabled=true;
- uiText($('startup-title'),L('Arbeitsstand wird geladen …','Loading workspace …'));
- uiText($('startup-detail'),L('Stellen und persönliche Wiedervorlagen werden geöffnet.','Opening jobs and personal follow-ups.'));
- uiText($('snapshot'),L('Stand wird geladen …','Loading workspace …'));
+ $('startup-title').textContent=t('Arbeitsstand wird geladen …');
+ $('startup-detail').textContent=t('Stellen und persönliche Wiedervorlagen werden geöffnet.');
+ $('snapshot').textContent=t('Stand wird geladen …');
  try{
+  if(!language||!window.CockpitEnglish||!workspace||!window.CockpitResearch||!window.CockpitCollection||!window.CockpitPersonal||!window.CockpitWriting||!window.CockpitPlanning||!window.CockpitCapture||!window.CockpitApplications){
+   throw Error(t('Ein Teil der Oberfläche konnte nicht geladen werden. Lade die Seite neu.'));
+  }
+  researchViews=CockpitResearch.views({el,safeLink,labels,selectionOf,selectionLabels});
   await load();
   delete document.body.dataset.startup;
   $('startup-state').hidden=true;
   nav.removeAttribute('inert');
-  for(const id of ['sidebar-size','mobile-menu','open-finder'])$(id).disabled=false;
+  for(const id of ['sidebar-size','mobile-menu'])$(id).disabled=false;
+  $('open-finder').disabled=!window.CockpitFinder;
+  if(!window.CockpitFinder)$('open-finder').title=t('Die Schnellsuche fehlt. Lade die Seite neu.');
   if(isRetry){
    const heading=$('today-title');
    heading.tabIndex=-1;
@@ -3884,17 +5274,25 @@ async function startWorkspace(){
   }
  }catch(error){
   document.body.dataset.startup='error';
-  uiText($('snapshot'),L('Arbeitsstand nicht geladen','Workspace not loaded'));
-  uiText($('startup-title'),L('Arbeitsstand konnte nicht geladen werden','The workspace could not be loaded'));
-  uiText($('startup-detail'),localizedError(error));
+  $('snapshot').textContent=t('Arbeitsstand nicht geladen');
+  $('startup-title').textContent=t('Arbeitsstand konnte nicht geladen werden');
+  $('startup-detail').textContent=error.message;
   retry.hidden=false;
+  if(!researchViews)retry.textContent=t('Seite neu laden');
+  return;
  }finally{
   busy=false;
   retry.disabled=false;
  }
- if(!document.body.dataset.startup&&window.location.hash==='#stellen')await switchView('jobs',{enterList:true});
+ await openCollectionAddress();
+ const place=savedListPlace(true);
+ if(place&&window.performance.getEntriesByType?.('navigation')[0]?.type==='reload'&&
+    [collectionHash,reviewListHash,''].includes(location.hash)&&
+    (place.review===null?location.hash!==reviewListHash:location.hash===reviewListHash))await resumeList(place);
+ await restoreLanguageView();
 }
-$('startup-retry').addEventListener('click',()=>{if(!busy)startWorkspace();});
+$('startup-retry').addEventListener('click',()=>{if(!busy){if(!researchViews)location.reload();else startWorkspace();}});
+window.addEventListener('hashchange',openCollectionAddress);
 
 $('backup-tab').addEventListener('click',()=>switchView('backup'));
 function confirmedRestoreReceipt(restored){
@@ -3924,65 +5322,54 @@ function confirmedRestoreReceipt(restored){
 }
 function showRestoredCopy(result,restored){
  const counts=restored.counts;
- const countSummary=CockpitLocale.join([
-  counts.jobs===1?L('1 Stelle','1 job'):L('{0} Stellen','{0} jobs',CockpitLocale.number(counts.jobs)),
-  counts.personal===1?L('1 persönlicher Datensatz','1 personal record'):
-   L('{0} persönliche Datensätze','{0} personal records',CockpitLocale.number(counts.personal)),
-  counts.proposals===1?L('1 Vorschlag','1 proposal'):L('{0} Vorschläge','{0} proposals',CockpitLocale.number(counts.proposals)),
-  counts.snippets===1?L('1 Textbaustein','1 text snippet'):L('{0} Textbausteine','{0} text snippets',CockpitLocale.number(counts.snippets||0))
- ],', ');
- result.replaceChildren(el('h3',L('Neue Sicherungskopie erstellt · noch nicht aktiv','Backup copy created · inactive')),
-  el('p',L('{0}. Inhalte nicht auf Richtigkeit geprüft.','{0}. Content accuracy was not checked.',countSummary)),
+ result.replaceChildren(el('h3',t('Neue Sicherungskopie erstellt · noch nicht aktiv')),
+  el('p',t`${counts.jobs} Stellen, ${counts.personal} persönliche Datensätze, ${counts.proposals} Vorschläge, ${counts.snippets||0} Textbausteine. Inhalte nicht auf Richtigkeit geprüft.`),
   el('p',restored.path));
  if(restored.inspect_command){
-  result.append(el('p',restored.start_mode==='container'?L('Inaktive Kopie prüfen. Den Befehl im bisherigen Compose-Projekt mit demselben Datenvolume ausführen.','Inspect the inactive copy. Run this command in the current Compose project with the same data volume.'):L('Inaktive Kopie prüfen. Der aktuelle Server kann weiterlaufen.','Inspect the inactive copy. The current server can keep running.')),el('pre',restored.inspect_command));
+  result.append(el('p',t('Die Befehle sind für eine POSIX-Shell wie zsh oder bash geschrieben.'),'muted'));
+  result.append(el('p',restored.start_mode==='container'?t('Inaktive Kopie prüfen. Den Befehl im bisherigen Compose-Projekt mit demselben Datenvolume ausführen.'):t('Inaktive Kopie prüfen. Der aktuelle Server kann weiterlaufen.')),el('pre',restored.inspect_command));
  }
  if(restored.start_mode==='container'){
-  result.append(el('p',L('Zum bewussten Wechsel mit der mitgelieferten Compose-Konfiguration diese beiden Werte in der bestehenden Projekt-.env setzen. Andere Einstellungen und die bisherige Datenbankdatei behalten.','To switch using the supplied Compose configuration, set these two values in the project’s existing .env file. Keep the other settings and the previous database file.')),
-   el('pre','JOBCOCKPIT_DB='+restored.filename+'\nJOBCOCKPIT_PORT='+new URL(restored.start_url).port),
-   el('p',L('Erst wenn die Kopie geprüft ist und du wechseln möchtest, den Dienst im selben Compose-Projekt mit diesem Befehl neu erstellen.','After inspecting the copy, use this command to recreate the service in the same Compose project if you want to switch.')),
+  result.append(el('p',t('Zum Wechsel diese Werte in der .env des bisherigen Compose-Projekts setzen. Andere Einstellungen und die bisherige Datenbankdatei behalten.')),
+   el('pre','JOBCOCKPIT_DB='+restored.filename+'\nJOBCOCKPIT_DB_MODE=existing\nJOBCOCKPIT_PORT='+new URL(restored.start_url).port+'\nJOBCOCKPIT_TIMEZONE='+language.timeZone),
+   el('p',t('Erst wenn die Kopie geprüft ist und du wechseln möchtest, den Dienst im selben Compose-Projekt mit diesem Befehl neu erstellen.')),
    el('pre',restored.start_command));
  }else{
-  result.append(el('p',L('Zum bewussten Wechsel den eigenen laufenden Server mit Strg+C stoppen und diesen Befehl ausführen. Die bisherige Datenbankdatei behalten.','To switch, stop your running server with Ctrl+C and run this command. Keep the previous database file.')),el('pre',restored.start_command));
+  result.append(el('p',t('Zum bewussten Wechsel den eigenen laufenden Server mit Strg+C stoppen und diesen Befehl ausführen. Die bisherige Datenbankdatei behalten.')),el('pre',restored.start_command));
  }
- result.append(el('p',L('Nach dem Wechsel {0} öffnen und den angezeigten Arbeitsdateipfad mit {1} vergleichen.', 'After switching, open {0} and compare the displayed workspace path with {1}.',restored.start_url,restored.path)));
+ result.append(el('p',t`Nach dem Wechsel ${restored.start_url} öffnen und den angezeigten Arbeitsdateipfad mit ${restored.path} vergleichen.`));
 }
 $('restore-file').addEventListener('change',async event=>{
  const input=event.target,file=input.files[0];if(!file)return;
- if(busy){message(L('Bitte laufende Aktion abwarten.','Wait for the current action to finish.'));input.value='';return;}
+ if(state.temporary_demo){input.value='';return;}
+ if(busy){message(t('Bitte laufende Aktion abwarten.'));input.value='';return;}
  const result=$('restore-result');
  if(file.size>10*1024*1024){
-  result.replaceChildren(el('p',L('Sicherung maximal 10 MB. Größere Dateien über die CLI wiederherstellen.','Backups can be up to 10 MB here. Use the CLI to restore larger files.')));input.value='';return;
+  result.replaceChildren(el('p',t('Sicherung maximal 10 MB. Größere Dateien über die CLI wiederherstellen.')));input.value='';return;
  }
- if(!window.confirm(String(L('Diese lokale Sicherung prüfen und ausschließlich als neue, inaktive Kopie speichern? Dein laufender Bestand bleibt unverändert.','Check this local backup and save it as a new, inactive copy? The active workspace will stay as it is.')))){input.value='';return;}
- busy=true;input.disabled=true;result.replaceChildren(el('p',L('Sicherung wird lokal geprüft …','Checking backup locally …')));
+ if(!window.confirm(t('Diese lokale Sicherung prüfen und ausschließlich als neue, inaktive Kopie speichern? Dein laufender Bestand bleibt unverändert.'))){input.value='';return;}
+ busy=true;input.disabled=true;result.replaceChildren(el('p',t('Sicherung wird lokal geprüft …')));
  try{
   const bytes=new Uint8Array(await file.arrayBuffer());let binary='';
   for(let offset=0;offset<bytes.length;offset+=32768)binary+=String.fromCharCode(...bytes.subarray(offset,offset+32768));
   const restored=await api('/api/restore-copy',{sqlite_base64:btoa(binary)});
-  if(!confirmedRestoreReceipt(restored))throw newUiError(L('Die Angaben zur inaktiven Kopie sind unvollständig oder widersprüchlich.','The inactive copy details are incomplete or inconsistent.'));
+  if(!confirmedRestoreReceipt(restored))throw Error(t('Die Angaben zur inaktiven Kopie sind unvollständig oder widersprüchlich.'));
   showRestoredCopy(result,restored);
-  message(L('Sicherung als neue Kopie wiederhergestellt. Aktiver Arbeitsbestand unverändert.','Backup restored as a new copy. The active workspace stayed as it was.'));
+  message(t('Sicherung als neue Kopie wiederhergestellt. Aktiver Arbeitsbestand unverändert.'),'status');
  }catch(error){
-  result.replaceChildren(el('p',L('Wiederherstellung nicht bestätigt. {0}','Restore could not be confirmed. {0}',localizedError(error))),el('p',L('Eine neue Kopie kann bereits im Datenordner neben der aktiven Arbeitsdatei liegen. Prüfe den Ordner vor einem erneuten Versuch.','A new copy may already exist beside the active workspace file. Check the data folder before trying again.')));
-  message(L('Wiederherstellung nicht bestätigt.','Restore could not be confirmed.'));
+  result.replaceChildren(el('p',t('Wiederherstellung nicht bestätigt. ')+error.message),el('p',t('Eine neue Kopie kann bereits im Datenordner neben der aktiven Arbeitsdatei liegen. Prüfe den Ordner vor einem erneuten Versuch.')));
+  message(t('Wiederherstellung nicht bestätigt.'));
  }finally{busy=false;input.disabled=false;input.value='';}
 });
 
 // Personal snippet library. No implicit insert, draft replacement, or research import.
-function snippetPicker(draft,onChange){
- const box=el('div',undefined,'full snippet-picker'),label=el('label',L('Gespeicherten Textbaustein wählen','Choose a saved text snippet')),select=el('select'),preview=el('p','','snippet-preview'),insert=el('button',L('Baustein am Ende anhängen','Append snippet to end'));
- select.id='draft-snippet';
- const emptyOption=el('option',L('Baustein auswählen','Select a snippet'));
- emptyOption.value='';
- select.append(emptyOption);
- for(const item of state.snippets||[])select.append(new Option(item.title,item.id));
- label.append(select);
- insert.type='button';insert.disabled=true;
- let previewBody=null; // Append the displayed snapshot, never a newer unseen library value.
- select.addEventListener('change',()=>{const item=(state.snippets||[]).find(x=>x.id===select.value);previewBody=item?.body??null;preview.textContent=previewBody||'';insert.disabled=previewBody===null;});
- insert.addEventListener('click',()=>{if(busy||previewBody===null)return;const combined=draft.value+(draft.value?'\n\n':'')+previewBody;if(combined.length>50000){message(L('Entwurf wäre länger als 50.000 Zeichen. Nichts eingefügt.','Appending the snippet would exceed the 50,000-character draft limit. The draft stayed as it was.'));return;}draft.value=combined;onChange();message(L('Baustein angehängt, noch nicht gespeichert. Text für diese Stelle prüfen.','Snippet appended. Review the text for this job before saving.'));});
- box.append(label,preview,insert);return box;
+let snippetBase=null,creationId=null,pendingSnippet=null;
+function snippetInput(){
+ return {title:$('snippet-title').value,body:$('snippet-body').value};
+}
+function normalizedSnippet({title,body}){
+ // Match Python str.strip on the title. The body is always literal text.
+ return {title:title.replace(/^[\p{White_Space}\u001c-\u001f]+|[\p{White_Space}\u001c-\u001f]+$/gu,''),body};
 }
 async function copyFieldText(field,feedback){
  const value=field.value;
@@ -3990,28 +5377,33 @@ async function copyFieldText(field,feedback){
  const trigger=document.activeElement;
  try{
   await navigator.clipboard.writeText(value);
-  if(field.value===value)uiText(feedback,L('Kopiert.','Copied.'));
+  if(field.value===value)feedback.textContent=t('Kopiert.');
  }catch{
   if(!field.isConnected||field.closest('[hidden]')||field.value!==value||document.activeElement!==trigger)return;
-  field.focus();field.select();uiText(feedback,L('Text markiert. Mit der Kopierfunktion deines Geräts übernehmen.','Text selected. Use your device’s copy command.'));
+  field.focus();field.select();feedback.textContent=t('Text markiert. Mit der Kopierfunktion deines Geräts übernehmen.');
  }
 }
 $('copy-snippet').addEventListener('click',()=>copyFieldText($('snippet-body'),$('snippet-copy-feedback')));
-const snippetInputCopy=editorCopyButton('snippet',()=>({snippet_id:snippetId,snippet_version:snippetVersion,fields:{title:$('snippet-title').value,body:$('snippet-body').value}}));
+const snippetInputCopy=editorCopyButton('snippet',()=>({snippet_id:snippetBase?.id??null,snippet_version:snippetBase?.version??0,fields:snippetInput()}));
 $('snippet-copy-tools').append(snippetInputCopy);
 function syncSnippetTools(){
  const editorOpen=!$('snippet-editor').hidden,hasSnippets=!!state.snippets?.length;
+ const snippetId=snippetBase?.id,verifying=!!pendingSnippet;
  $('snippet-library').hidden=editorOpen&&!hasSnippets;
  $('snippet-search-field').hidden=!hasSnippets;
- $('refresh-snippets').hidden=!hasSnippets&&!snippetSaveUncertain;
- uiText($('refresh-snippets'),snippetSaveUncertain?L('Gespeicherten Stand prüfen','Check saved workspace'):L('Neu laden','Reload'));
+ const refresh=$('refresh-snippets'),save=$('snippet-form').querySelector('[type=submit]');
+ const anchor=editorOpen&&verifying?save:$('new-snippet');
+ if(refresh.nextElementSibling!==anchor)anchor.before(refresh);
+ refresh.hidden=!hasSnippets&&!verifying;
+ refresh.textContent=verifying?t('Gespeicherten Stand prüfen'):t('Neu laden');
+ save.hidden=verifying;
  $('new-snippet').hidden=editorOpen&&!snippetId;
- $('variant-snippet').hidden=!snippetId||snippetSaveUncertain;
+ $('variant-snippet').hidden=!snippetId||verifying;
  $('copy-snippet').hidden=!$('snippet-body').value;
- snippetInputCopy.hidden=!dirty&&!snippetSaveUncertain;
+ snippetInputCopy.hidden=!dirty&&!verifying;
  $('snippet-copy-tools').hidden=$('copy-snippet').hidden&&snippetInputCopy.hidden;
- $('snippet-recovery').hidden=editorOpen||!snippetSaveUncertain;
- uiText($('snippet-recovery'),snippetSaveUncertain?L('Der letzte Speichervorgang wurde nicht bestätigt. Prüfe den gespeicherten Stand.','The last save could not be confirmed. Check the saved workspace.'):'');
+ $('snippet-recovery').hidden=editorOpen||!verifying;
+ $('snippet-recovery').textContent=verifying?snippetUncertaintyMessage():'';
  for(const button of $('snippet-list').querySelectorAll('button')){
   button.setAttribute('aria-current',String(editorOpen&&snippetId===button.dataset.snippetId));
  }
@@ -4021,19 +5413,19 @@ function renderSnippetList(){
  const library=state.snippets||[];
  const matches=library.filter(item=>[item.title,item.body].some(value=>value.toLocaleLowerCase('de').includes(term)))
   .sort((a,b)=>listCollator.compare(a.title,b.title)||compareExact(a.id,b.id));
- uiText($('snippet-count'),term&&library.length?L('{0} von {1} Bausteinen','{0} of {1} snippets',CockpitLocale.number(matches.length),CockpitLocale.number(library.length)):'');
+ $('snippet-count').textContent=term&&library.length?matches.length+t(' von ')+library.length+t(' Bausteinen'):'';
  const fragment=document.createDocumentFragment();
  for(const item of matches){
   const button=el('button',undefined,'snippet-item');
   button.type='button';button.dataset.snippetId=item.id;
   button.setAttribute('aria-controls','snippet-editor');
-  uiAttr(button,'aria-label',L('{0} bearbeiten','Edit {0}',item.title));
+  button.setAttribute('aria-label',item.title+t(' bearbeiten'));
   const description=el('span',undefined,'snippet-description');
   description.append(el('strong',item.title),el('small',boundedExcerpt(item.body.replace(/\s+/g,' ').trim())));
-  button.append(description,el('span',L('Bearbeiten','Edit'),'snippet-item-action'));
+  button.append(description,el('span',t('Bearbeiten'),'snippet-item-action'));
   button.addEventListener('click',()=>{
    if(busy)return;
-   if(item.id!==snippetId){
+   if(item.id!==snippetBase?.id){
     if(!mayLeave())return;
     dirty=false;editSnippet(item.id);
    }
@@ -4043,46 +5435,51 @@ function renderSnippetList(){
  }
  if(!matches.length){
   const empty=el('div',undefined,'tool-empty');
-  empty.append(el('h3',library.length?L('Keine passenden Bausteine','No matching snippets'):L('Noch keine Textbausteine','No text snippets yet')));
-  empty.append(el('p',library.length?L('Ändere oder leere die Suche.','Change or clear the search.'):L('Gespeicherte Bausteine kannst du an ein Anschreiben anhängen.','You can append saved snippets to a cover letter.')));
+  empty.append(el('h3',library.length?t('Keine passenden Bausteine'):t('Noch keine Textbausteine')));
+  empty.append(el('p',library.length?t('Ändere oder leere die Suche.'):t('Gespeicherte Bausteine kannst du direkt im Anschreiben einfügen.')));
   fragment.append(empty);
  }
  area.replaceChildren(fragment);syncSnippetTools();
 }
 $('snippet-search').addEventListener('input',renderSnippetList);
 $('variant-snippet').addEventListener('click',()=>{
- if(busy||!snippetId||snippetSaveUncertain)return;
- const suffix=String(L(' (Variante)',' (variant)')),title=$('snippet-title').value,body=$('snippet-body').value;
+ if(busy||!snippetBase||pendingSnippet)return;
+ const suffix=t(' (Variante)'),title=$('snippet-title').value,body=$('snippet-body').value;
  editSnippet(null,{open:true});
- const trimmed=title.slice(0,codePointStart(title,Math.min(title.length,120-suffix.length)));
+ const trimmed=Array.from(title).slice(0,120-Array.from(suffix).length).join('');
  $('snippet-title').value=trimmed.trimEnd()+suffix;$('snippet-body').value=body;
  $('snippet-body').dispatchEvent(new Event('input',{bubbles:true}));
- uiText($('snippet-editor-title'),L('Neue Variante','New variant'));
+ $('snippet-editor-title').textContent=t('Neue Variante');
  revealSnippetEditor();
 });
-function snippetUncertaintyMessage(){return L('Speichern nicht bestätigt. Der Baustein kann bereits gespeichert sein. Sichere bei Bedarf deine Eingaben und prüfe den gespeicherten Stand.','The save could not be confirmed. The snippet may already have been saved. Keep a copy of your entries if needed and check the saved workspace.');}
-function restoreSnippetSaveButton(){document.querySelector('#snippet-form button[type=submit]').disabled=snippetSaveUncertain;syncSnippetTools();}
+function snippetUncertaintyMessage(){
+ if(pendingSnippet.detached)return t('Bitte zuerst den letzten Speichervorgang prüfen. Deine Eingaben bleiben erhalten.');
+ return (pendingSnippet.submitted?t('Speichern nicht bestätigt. Der Baustein kann bereits gespeichert sein.'):t('Inzwischen hat sich die gespeicherte Version geändert.'))+
+  t(' Beim Prüfen bleiben deine Eingaben erhalten.');
+}
+function restoreSnippetSaveButton(){document.querySelector('#snippet-form button[type=submit]').disabled=!!pendingSnippet;syncSnippetTools();}
 function revealSnippetEditor(){const title=$('snippet-title');title.focus({preventScroll:true});revealInView(title,{block:'center'});}
 function editSnippet(id,{open=Boolean(id)}={}){
  const item=(state.snippets||[]).find(x=>x.id===id);
- snippetId=item?.id||null;snippetVersion=item?.version||0;
+ // Leaving via mayLeave explicitly discards the buffer, never the pending ID check.
+ if(pendingSnippet){pendingSnippet.detached=true;pendingSnippet.submitted=null;}
+ snippetBase=item||null;creationId=null;
  $('snippet-editor').hidden=!open;
  $('snippet-title').value=item?.title||'';
  $('snippet-body').value=item?.body||'';
- uiText($('snippet-copy-feedback'),'');
- uiText($('snippet-editor-title'),item?L('Baustein bearbeiten','Edit snippet'):L('Neuer Baustein','New snippet'));
- uiText($('snippet-saved'),snippetSaveUncertain?snippetUncertaintyMessage():'');
+ $('snippet-copy-feedback').textContent='';
+ $('snippet-editor-title').textContent=item?t('Baustein bearbeiten'):t('Neuer Baustein');
+ $('snippet-saved').textContent=pendingSnippet?snippetUncertaintyMessage():'';
  restoreSnippetSaveButton();
 }
 function restoreSnippetEditor(){
- const exists=(state.snippets||[]).some(item=>item.id===snippetId);
- editSnippet(exists?snippetId:null,{open:exists});
+ editSnippet(snippetBase?.id);
 }
 $('snippets-tab').addEventListener('click',()=>switchView('snippets'));
 $('new-snippet').addEventListener('click',()=>{if(busy||!mayLeave())return;dirty=false;editSnippet(null,{open:true});revealSnippetEditor();});
 $('cancel-snippet').addEventListener('click',()=>{
  if(busy||!mayLeave())return;
- const selectedItem=[...$('snippet-list').querySelectorAll('button')].find(button=>button.dataset.snippetId===snippetId);
+ const selectedItem=[...$('snippet-list').querySelectorAll('button')].find(button=>button.dataset.snippetId===snippetBase?.id);
  dirty=false;editSnippet(null,{open:false});
  const next=selectedItem||$('new-snippet');
  next.focus({preventScroll:true});
@@ -4090,134 +5487,129 @@ $('cancel-snippet').addEventListener('click',()=>{
 });
 for(const id of ['snippet-title','snippet-body'])$(id).addEventListener('input',()=>{
  dirty=true;
- if(id==='snippet-body')uiText($('snippet-copy-feedback'),'');
- uiText($('snippet-saved'),snippetSaveUncertain?snippetUncertaintyMessage():L('Ungespeichert','Unsaved'));
+ if(id==='snippet-body')$('snippet-copy-feedback').textContent='';
+ $('snippet-saved').textContent=pendingSnippet?snippetUncertaintyMessage():t('Ungespeichert');
  syncSnippetTools();
 });
+function setSnippetEditor(saved,values,feedback){
+ if(!snippetBase)$('snippet-search').value='';
+ snippetBase=saved;creationId=null;
+ if($('snippet-title').value!==values.title)$('snippet-title').value=values.title;
+ if($('snippet-body').value!==values.body){
+  $('snippet-body').value=values.body;
+  $('snippet-copy-feedback').textContent='';
+ }
+ dirty=values.title!==saved.title||values.body!==saved.body;
+ $('snippet-editor-title').textContent=t('Baustein bearbeiten');
+ $('snippet-saved').textContent=feedback+t(' · Version ')+saved.version+(dirty?t(' · Eigene Änderungen noch nicht gespeichert.'):'');
+ renderSnippetList();
+}
+async function checkSnippet(){
+ const snapshot=await api('/api/state');
+ validateWorkspace(snapshot);
+ if(!Array.isArray(snapshot.snippets))throw Error(t('Die Bibliothek fehlt im geladenen Stand.'));
+ const {id,version,submitted,detached}=pendingSnippet;
+ const saved=snapshot.snippets.find(item=>item.id===id);
+ if(!saved&&version)throw Error(t('Der bisherige Baustein fehlt im geladenen Stand.'));
+ if(detached||!saved){
+  installState(snapshot);
+  const notice=saved?t('Baustein „')+saved.title+t('“ · Version ')+saved.version+t(' liegt vor.'):
+   t('Kein Baustein mit dieser ID gefunden. Du kannst erneut speichern.');
+  pendingSnippet=null;
+  if(detached&&!dirty)restoreSnippetEditor();
+  $('snippet-saved').textContent=notice+(dirty?t(' Eingaben noch nicht gespeichert.'):'');
+  message($('snippet-editor').hidden?notice:'','status');
+  return;
+ }
+ const local=normalizedSnippet(snippetInput()),base=snippetBase?normalizedSnippet(snippetBase):{title:'',body:''};
+ const {values,conflicts}=CockpitPersonal.reconcile(base,local,saved,saved.version>version?submitted:null);
+ if(conflicts.length){
+  const context={caption:t('Textbaustein · ')+saved.title,version:saved.version};
+  const choices=await CockpitPersonal.chooseConflicts(context,conflicts,{title:t('Titel'),body:t('Text')},local,saved);
+  if(!choices)throw Error(t('Abgleich abgebrochen.'));
+  Object.assign(values,choices);
+ }
+ installState(snapshot);
+ pendingSnippet=null;
+ setSnippetEditor(saved,values,t('Gespeicherten Stand geprüft'));
+ message('');
+}
 $('refresh-snippets').addEventListener('click',async()=>{
- if(busy||!mayLeave())return;
+ if(busy||(!pendingSnippet&&!mayLeave()))return;
  const controls=[...$('snippet-form').querySelectorAll('input,textarea,button')];
- const verifying=snippetSaveUncertain;
+ const verifying=!!pendingSnippet;
  busy=true;controls.forEach(control=>{control.disabled=true;});
  try{
-  await load();
-  snippetSaveUncertain=false;dirty=false;restoreSnippetEditor();
-  message(verifying?L('Bausteine neu geladen. Prüfe, ob dein Text bereits gespeichert ist.','Snippets reloaded. Check whether your text has already been saved.'):L('Bausteine neu geladen.','Snippets reloaded.'));
+  if(verifying)await checkSnippet();
+  else{
+   await load();
+   dirty=false;restoreSnippetEditor();
+   message(t('Bausteine neu geladen.'),'status');
+  }
  }catch(error){
-  message(L('Neu laden fehlgeschlagen. Eingaben bleiben erhalten: {0}', 'Reload failed. Your entries are still here: {0}',localizedError(error)));
+  const text=(verifying?t('Stand noch nicht bestätigt. '):t('Neu laden fehlgeschlagen. '))+error.message+t(' Eingaben bleiben erhalten.');
+  if(verifying)$('snippet-saved').textContent=text;
+  message(verifying&&!$('snippet-editor').hidden?'':text);
  }finally{
   busy=false;controls.forEach(control=>{control.disabled=false;});restoreSnippetSaveButton();
+  if(verifying&&!$('snippet-editor').hidden){
+   const next=pendingSnippet?$('refresh-snippets'):$('snippet-form').querySelector('[type=submit]');
+   next.focus({preventScroll:true});revealInView(next);
+  }
  }
 });
 $('snippet-form').addEventListener('submit',async event=>{
  event.preventDefault();
  if(busy||$('snippet-editor').hidden)return;
- if(snippetSaveUncertain){message(snippetUncertaintyMessage());return;}
- const submitted={id:snippetId,version:snippetVersion,title:$('snippet-title').value,body:$('snippet-body').value};
+ if(pendingSnippet){message(snippetUncertaintyMessage());return;}
+ const id=snippetBase?.id??(creationId??=newLocalId('TEXT')),version=snippetBase?.version??0;
+ const submitted={id,version,...snippetInput()},expected=normalizedSnippet(submitted);
  const controls=[...$('snippet-form').querySelectorAll('input,textarea,button')];
  busy=true;controls.forEach(control=>{control.disabled=true;});
  try{
   const result=await api('/api/snippets',submitted);
-  // The server strips Python whitespace at the edges of a title and preserves the entire body.
-  const savedTitle=submitted.title.replace(/^[\p{White_Space}\u001c-\u001f]+|[\p{White_Space}\u001c-\u001f]+$/gu,'');
-  if(!validReceiptId(result?.id)||result.version!==submitted.version+1||result.title!==savedTitle||
-     result.body!==submitted.body||(submitted.id!==null?result.id!==submitted.id:(state.snippets||[]).some(item=>item.id===result.id))){
-   throw newUiError(L('Die Antwort enthält keine gültige Speicherbestätigung.','The response did not contain a valid save receipt.'));
+  if(result?.id!==id||result.version!==version+1||result.title!==expected.title||result.body!==expected.body){
+   throw Error(t('Die Antwort enthält keine gültige Speicherbestätigung.'));
   }
-  state.snippets=[...(state.snippets||[]).filter(item=>item.id!==result.id),result];
-  snippetId=result.id;snippetVersion=result.version;dirty=false;
-  if(submitted.id===null)$('snippet-search').value='';
-  $('snippet-title').value=result.title;
-  renderSnippetList();
-  uiText($('snippet-editor-title'),L('Baustein bearbeiten','Edit snippet'));
-  uiText($('snippet-saved'),L('Lokal gespeichert','Saved locally'));
-  message(L('Textbaustein gespeichert.','Text snippet saved.'));
+  state.snippets=[...(state.snippets||[]).filter(item=>item.id!==id),result];
+  setSnippetEditor(result,expected,t('Lokal gespeichert'));
+  message('');
  }catch(error){
-  snippetSaveUncertain=!definiteWriteRejection(error);
-  const status=snippetSaveUncertain?snippetUncertaintyMessage():L('Nicht gespeichert. Eigene Eingabe bleibt erhalten. {0}', 'The snippet was not saved. Your entry is still here. {0}',localizedError(error));
-  uiText($('snippet-saved'),status);
-  message(status);
+  const rejected=definiteWriteRejection(error);
+  if(!rejected||error.status===409)pendingSnippet={id,version,submitted:rejected?null:expected};
+  $('snippet-saved').textContent=pendingSnippet?snippetUncertaintyMessage():t('Nicht gespeichert. Eigene Eingabe bleibt erhalten. ')+error.message;
+  message('');
  }finally{
   busy=false;controls.forEach(control=>{control.disabled=false;});restoreSnippetSaveButton();
+  if(pendingSnippet)$('refresh-snippets').focus({preventScroll:true});
  }
 });
 
 function overviewRole(job){
  const card=el('article',undefined,'plan-card'),heading=el('h4');
  card.dataset.jobId=job.id;
- const edit=dashboardButton(job.research.title||L('Stelle ohne Titel','Untitled job'),()=>openPlannedJob(job),'overview-job');
+ const edit=dashboardButton(job.research.title||t('Stelle ohne Titel'),()=>openPlannedJob(job),'overview-job');
  heading.append(edit);card.append(heading);
  if(job.research.employer)card.append(el('p',job.research.employer,'plan-company'));
  if(job.personal.next_step?.trim())appendPlanText(card,job.personal.next_step,'step');
  const metadata=[];
- if(job.personal.priority?.trim())metadata.push(L('Priorität {0}','Priority {0}',job.personal.priority));
- if(job.personal.followup_on?.trim())metadata.push(L('Wiedervorlage {0}','Follow-up {0}',catalogDate(job.personal.followup_on)));
- if(metadata.length)card.append(el('p',CockpitLocale.join(metadata),'muted'));
+ const context=planContext(job);if(context)metadata.push(context);
+ if(job.personal.priority?.trim())metadata.push(t('Priorität ')+job.personal.priority);
+ if(job.personal.followup_on?.trim())metadata.push(t('Wiedervorlage ')+catalogDate(job.personal.followup_on));
+ if(metadata.length)card.append(el('p',metadata.join(' · '),'muted'));
+ if(CockpitPlanning.hasApplicationWork(job))showDeadlineCaution(card,job);
+ addNotePreview(card,job);
+ if(job.cover_letter_draft?.trim()&&!interruptionFor(job.id))card.append(dashboardButton(t('Anschreiben öffnen'),()=>openPlannedJob(job,'draft'),'overview-letter'));
  return card;
 }
+// Instantiate only after the startup guard has checked the required scripts.
 function renderOverview(){
- const groups=new Map(),host=$('overview-groups');
- for(const job of state.jobs){
-  const value=job.personal.application_status||'',status=value.trim()?value:'';
-  if(!groups.has(status))groups.set(status,[]);
-  groups.get(status).push(job);
- }
- host.replaceChildren();
- const roleCount=count=>count===1?L('1 Stelle','1 job'):L('{0} Stellen','{0} jobs',CockpitLocale.number(count));
- const missing=groups.get('')||[];
- groups.delete('');
- const withStatus=state.jobs.length-missing.length;
- uiText($('overview-count'),withStatus?L('{0} mit Bewerbungsstatus','{0} with an application status',roleCount(withStatus)):'');
- if(!withStatus){
-  const empty=el('section',undefined,'dashboard-empty overview-group');empty.dataset.status='';
-  if(!state.jobs.length){
-   empty.append(el('h3',L('Noch keine Stellen gespeichert','No jobs saved yet')),dashboardButton(L('Erste Stelle erfassen','Add your first job'),openNewJob,'primary'));
-  }else{
-   empty.append(el('h3',L('Noch kein Bewerbungsstatus erfasst','No application status recorded yet')),el('p',L('Öffne eine Stelle, um deinen Bewerbungsstatus einzutragen.','Open a job to enter your application status.')),
-    dashboardButton(L('{0} ansehen','View {0}',roleCount(missing.length)),()=>openDashboardCollection('status-filter','empty'),'primary'));
-  }
-  host.append(empty);return;
- }
- const emptyLabels=['Ohne Statusangabe','No status provided'];
- const emptyLabel=L(...emptyLabels);
- const visibleLabel=value=>value.trim().replace(/\s+/g,' ');
- const labels=new Set([...groups.keys()].map(visibleLabel));
- const statuses=el('div',undefined,'overview-statuses');
- host.append(statuses);
- for(const [status,jobs] of [...groups].sort(([a],[b])=>listCollator.compare(a,b)||compareExact(a,b))){
-  let name=status;
-  if(missing.length&&emptyLabels.includes(visibleLabel(status))){
-   const names=[`Gespeicherter Status „${status}“`,`Saved status “${status}”`].map(base=>{
-    let distinct=base,index=2;
-    while(labels.has(visibleLabel(distinct)))distinct=`${base} (${index++})`;
-    labels.add(visibleLabel(distinct));
-    return distinct;
-   });
-   name=L('{0}','{1}',...names);
-  }
-  const section=el('section',undefined,'overview-group'),header=el('header',undefined,'overview-group-header');
-  section.dataset.status=status;
-  const count=roleCount(jobs.length);
-  const open=dashboardButton(L('{0} in der Liste ansehen','View {0} in the list',count),()=>openDashboardCollection('status-filter','value:'+status),'overview-open');
-  uiAttr(open,'aria-label',L('{0} · {1} in der Stellenliste ansehen','{0} · View {1} in the job list',name,count));
-  header.append(el('h3',name),open);section.append(header);
-  const ordered=[...jobs].sort((a,b)=>{
-   const ap=a.personal.priority?.trim()||'',bp=b.personal.priority?.trim()||'';
-   return Number(!ap)-Number(!bp)||listCollator.compare(ap,bp)||listCollator.compare(a.research.title,b.research.title)||
-    listCollator.compare(a.research.employer,b.research.employer)||compareJobIds(a,b);
-  });
-  section.append(...ordered.slice(0,5).map(overviewRole));
-  if(jobs.length>5)section.append(el('p',L('5 von {0} sichtbar · nach Priorität, dann Titel','Showing 5 of {0} · by priority, then title',CockpitLocale.number(jobs.length)),'muted overview-limit'));
-  statuses.append(section);
- }
- if(missing.length){
-  const section=el('section',undefined,'overview-group overview-unassigned');
-  section.dataset.status='';
-  const open=dashboardButton(L('{0} ansehen','View {0}',roleCount(missing.length)),()=>openDashboardCollection('status-filter','empty'),'overview-open');
-  uiAttr(open,'aria-label',L('{0} ohne Bewerbungsstatus ansehen','View {0} without an application status',roleCount(missing.length)));
-  section.append(el('h3',emptyLabel),open);
-  host.append(section);
- }
+ applications??=CockpitApplications.create({
+  el,button:dashboardButton,overviewRole,firstJobChoices,openPlannedJob,appendPlanText,focusFinderTarget,
+  decisionLabel:job=>selectionOf(job)==='undecided'?'':selectionLabels[selectionOf(job)],
+  openStatus:value=>openDashboardCollection('status-filter',value)
+ });
+ applications.render(state.jobs,collectionCalendarDay());
 }
 $('overview-tab').addEventListener('click',()=>switchView('overview'));
 $('refresh-overview').addEventListener('click',()=>switchView('overview'));
@@ -4297,11 +5689,10 @@ function positionSidebarHint(){
 function showSidebarHint(control){
  if(sidebarNarrow?.matches||control.disabled)return;
  if(control!==sidebarSize&&document.body.dataset.sidebar!=='compact')return;
- const navLabel=control.querySelector('.nav-label');
- const label=navLabel?CockpitLocale.original(navLabel):CockpitLocale.original(control,'aria-label');
+ const label=control.querySelector('.nav-label')?.textContent||control.getAttribute('aria-label');
  const count=control.querySelector('#pending-count:not([hidden])')?.textContent;
  sidebarHintAnchor=control;
- uiText(sidebarHint.firstElementChild,count?CockpitLocale.join([label,count]):label);
+ sidebarHint.firstElementChild.textContent=count?label+' · '+count:label;
  sidebarHint.hidden=false;
  positionSidebarHint();
 }
@@ -4329,7 +5720,6 @@ for(const control of [sidebarSize,$('open-finder'),...sidebarNav.querySelectorAl
  control.addEventListener('focus',()=>{if(control.matches(':focus-visible'))showSidebarHint(control);});
  control.addEventListener('blur',()=>{if(sidebarHintAnchor===control)hideSidebarHint();});
 }
-CockpitLocale.onChange(()=>{if(sidebarHintAnchor)showSidebarHint(sidebarHintAnchor);});
 sidebarHint.addEventListener('pointerleave',sidebarHintPointerLeft);
 sidebarNav.addEventListener('scroll',positionSidebarHint);
 window.addEventListener('resize',positionSidebarHint);

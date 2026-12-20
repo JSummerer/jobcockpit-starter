@@ -1,42 +1,56 @@
 #!/usr/bin/env python3
-"""Local, single-user job cockpit. Python standard library only; no outbound networking."""
+"""Lokale Stellenverwaltung für eine Person. Benötigt nur die Python-Standardbibliothek."""
+
 import argparse
 import base64
 import binascii
-import tempfile
-import shlex
 import csv
 import hashlib
 import hmac
 import io
 import json
+import math
 import os
-from pathlib import Path
 import re
 import secrets
+import shlex
 import sqlite3
+import stat
 import sys
+import tempfile
+from contextlib import closing
 from datetime import date, datetime, timezone
-from zoneinfo import ZoneInfo
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer as BaseHTTPServer
+from pathlib import Path
+from unicodedata import normalize
 from urllib.parse import parse_qs, urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from job_catalog import catalog_metadata
 from job_fields import (
     CORRECTION_FIELDS, CSV_RESEARCH, DEADLINE, FIELDS, INTAKE_CSV_REQUIRED, INTAKE_CSV_RESEARCH,
     MANUAL_FIELDS, MANUAL_OPTIONAL_RESEARCH, PERSONAL, RESEARCH, SHAREABLE_RESEARCH,
-    catalog_metadata, personal_selection, proposal_effective_patch, proposal_patch, selection_changes,
-    shareable_research, strings, valid_calendar_day, valid_id, valid_proposal_source_url,
-    valid_url, validate_deadline_patch, validate_personal_record,
+    correction_provenance, manual_records, personal_selection,
+    proposal_effective_patch, proposal_patch, selection_changes,
+    shareable_research, strings, update_options, valid_calendar_day, valid_id, valid_proposal_source_url,
+    valid_url, validate_deadline_patch, validate_personal_record, validate_research_record,
 )
 
 ROOT = Path(__file__).resolve().parent
+BACKEND_FILES = ('cockpit.py', 'job_catalog.py', 'job_fields.py')
 STATIC_FILES = {
     '/': ('static/index.html', 'text/html; charset=utf-8'),
+    '/english.js': ('static/english.js', 'text/javascript; charset=utf-8'),
+    '/language.js': ('static/language.js', 'text/javascript; charset=utf-8'),
+    '/workspace.js': ('static/workspace.js', 'text/javascript; charset=utf-8'),
     '/app.js': ('static/app.js', 'text/javascript; charset=utf-8'),
-    '/locale.js': ('static/locale.js', 'text/javascript; charset=utf-8'),
-    '/locale-page.js': ('static/locale-page.js', 'text/javascript; charset=utf-8'),
-    '/locale-server.js': ('static/locale-server.js', 'text/javascript; charset=utf-8'),
+    '/collection.js': ('static/collection.js', 'text/javascript; charset=utf-8'),
+    '/personal.js': ('static/personal.js', 'text/javascript; charset=utf-8'),
+    '/writing.js': ('static/writing.js', 'text/javascript; charset=utf-8'),
+    '/capture.js': ('static/capture.js', 'text/javascript; charset=utf-8'),
+    '/research.js': ('static/research.js', 'text/javascript; charset=utf-8'),
     '/planning.js': ('static/planning.js', 'text/javascript; charset=utf-8'),
+    '/applications.js': ('static/applications.js', 'text/javascript; charset=utf-8'),
     '/finder.js': ('static/finder.js', 'text/javascript; charset=utf-8'),
     '/style.css': ('static/style.css', 'text/css; charset=utf-8'),
     '/dashboard.css': ('static/dashboard.css', 'text/css; charset=utf-8'),
@@ -47,12 +61,22 @@ EXAMPLE_FILES = {
     '/proposal.example.json': ('proposal.example.json', 'application/json; charset=utf-8'),
     '/proposal.example.csv': ('static/proposal.example.csv', 'text/csv; charset=utf-8'),
 }
+RUNTIME_FILES = (*BACKEND_FILES, *(name for name, _ in (STATIC_FILES | EXAMPLE_FILES).values()))
+
 DEFAULT_DB = ROOT / 'data' / 'cockpit.sqlite3'
+DEFAULT_TIMEZONE = 'Europe/Berlin'
 MAX_BYTES = 20 * 1024 * 1024
 MAX_RESTORE_BYTES = 10 * 1024 * 1024
 MAX_INTAKE_BYTES = 1024 * 1024
+MAX_REVIEW_LIST_BYTES = 64 * 1024
+MAX_REVIEW_LIST_LABEL_LENGTH = 160
 MAX_PROPOSALS = 100
+MAX_SAFE_INTEGER = 2**53 - 1  # Browser receipts compare IDs and versions exactly.
+ACTIVITY_LIMIT = 8
+PERSONAL_EDIT_FIELDS = (*PERSONAL, 'cover_letter_draft', 'favorite', 'declined')
 INTAKE_PREVIEW_KEY = secrets.token_bytes(32)
+
+# working_schema compares these statements with SQLite's stored SQL verbatim.
 SCHEMA_V1 = {
  'jobs': 'CREATE TABLE jobs (id TEXT PRIMARY KEY, research TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL)',
  'personal': 'CREATE TABLE personal (job_id TEXT PRIMARY KEY REFERENCES jobs(id), payload TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL)',
@@ -63,40 +87,116 @@ SCHEMA_V1 = {
 
 SCHEMA = {**SCHEMA_V1, 'snippets': 'CREATE TABLE snippets (id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL)'}
 
+
 def application_build(root):
     """Short fingerprint of the shipped program files, independent of installation path."""
-    files = ['cockpit.py', 'job_fields.py', *(name for name, _ in (STATIC_FILES | EXAMPLE_FILES).values())]
     build = hashlib.sha256()
-    for name in sorted(files):
+    for name in sorted(RUNTIME_FILES):
         with (root / name).open('rb') as source:
             content_hash = hashlib.file_digest(source, 'sha256').digest()
         build.update(name.encode('ascii') + b'\0' + content_hash)
     return build.hexdigest()[:16]
 
-def today_berlin():
-    return datetime.now(ZoneInfo('Europe/Berlin')).date()
 
 def now():
     return datetime.now(timezone.utc).isoformat(timespec='seconds')
 
+
+def calendar_timezone():
+    return os.environ.get('JOBCOCKPIT_TIMEZONE', DEFAULT_TIMEZONE)
+
+
+def calendar_zone():
+    """One explicit calendar for the local server, CLI and research checks."""
+    name = calendar_timezone()
+    if name == 'UTC':
+        return timezone.utc  # Also works on systems without an IANA database.
+    invalid = 'Ungültige JOBCOCKPIT_TIMEZONE. Bitte einen IANA-Namen wie Europe/Berlin oder UTC angeben.'
+    if (not re.fullmatch(r'[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*', name)
+            or name in ('localtime', 'posixrules', 'Factory') or name.startswith(('posix/', 'right/'))):
+        raise ValueError(invalid)
+    try:
+        return ZoneInfo(name)
+    except ZoneInfoNotFoundError:
+        try:
+            ZoneInfo('UTC')
+        except ZoneInfoNotFoundError:
+            raise ValueError('Zeitzonendaten fehlen. Bitte System-Zeitzonendaten oder das Python-Paket tzdata installieren oder JOBCOCKPIT_TIMEZONE=UTC wählen.') from None
+        raise ValueError('Zeitzone unbekannt oder nicht installiert. Bitte JOBCOCKPIT_TIMEZONE prüfen.') from None
+    except (ValueError, OSError):
+        raise ValueError(invalid) from None
+
+
+def calendar_now():
+    try:
+        local = datetime.fromisoformat(now()).astimezone(calendar_zone())
+    except OverflowError:
+        raise ValueError('Kalendertag außerhalb des unterstützten Zeitraums') from None
+    if local.year < 1000:
+        raise ValueError('Kalendertag benötigt ein Jahr zwischen 1000 und 9999')
+    return local
+
+
+def calendar_today():
+    return calendar_now().date()
+
+
+def calendar_state():
+    return {'calendar_today': calendar_today().isoformat(), 'calendar_timezone': calendar_timezone()}
+
+
 def dump(value):
     return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
 
-def connect(path=DEFAULT_DB):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(path)
-    os.chmod(path, 0o600)
-    db.row_factory = sqlite3.Row
-    db.execute('PRAGMA foreign_keys=ON')
-    return db
 
-def init(db):
+def browser_integer(value, minimum=1):
+    """Check a number before publishing a receipt or committing its write."""
+    if type(value) is not int or not minimum <= value <= MAX_SAFE_INTEGER:
+        raise ValueError('Ganzzahl außerhalb des sicheren Bereichs für den Browser')
+    return value
+
+
+def working_schema(db):
+    """Recognize only a new database or an exact supported schema."""
     version = db.execute('PRAGMA user_version').fetchone()[0]
     actual = dict(db.execute("SELECT name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"))
-    if version == 2 and actual == SCHEMA:
+    if actual != {0: {}, 1: SCHEMA_V1, 2: SCHEMA}.get(version):
+        raise ValueError('Unbekannte Datenbankversion oder unerwartetes Schema; keine Änderung')
+    return version
+
+
+def connect(path=DEFAULT_DB, *, mode='auto'):
+    path = Path(path)
+    if mode not in ('auto', 'new', 'existing'):
+        raise ValueError('Unbekannter Startmodus')
+    if mode != 'existing':
+        path.parent.mkdir(parents=True, exist_ok=True)
+    if mode == 'new':
+        # Reserve the name exclusively, even if a different process starts concurrently.
+        path.touch(mode=0o600, exist_ok=False)
+    if mode == 'auto':
+        db = sqlite3.connect(path)
+    else:
+        # mode=rw will not create a replacement if the chosen file went missing.
+        db = sqlite3.connect(path.absolute().as_uri()+'?mode=rw', uri=True)
+    try:
+        version = working_schema(db)  # Do not change permissions on an unrelated file.
+        if mode == 'existing' and version == 0:
+            raise ValueError('Leere Datei. Eine bestehende Job-Cockpit-Datenbank auswählen.')
+        os.chmod(path, 0o600)
+        db.row_factory = sqlite3.Row
+        db.execute('PRAGMA foreign_keys=ON')
+    except Exception:
+        db.close()
+        raise
+    return db
+
+
+def init(db):
+    version = working_schema(db)
+    if version == 2:
         return
-    if version == 1 and actual == SCHEMA_V1:
+    if version == 1:
         # Backup before opening a write transaction. Failure aborts migration.
         path = Path(db.execute('PRAGMA database_list').fetchone()[2])
         if not path.is_file():
@@ -109,8 +209,6 @@ def init(db):
             db.execute(SCHEMA['snippets'])
             db.execute('PRAGMA user_version=2')
         return
-    if version != 0 or actual:
-        raise ValueError('Unbekannte Datenbankversion oder unerwartetes Schema; keine Änderung')
     with db:
         db.execute('BEGIN IMMEDIATE')
         for statement in SCHEMA.values():
@@ -119,8 +217,13 @@ def init(db):
 
 
 def log(db, action, job_id=None, detail=''):
-    db.execute('INSERT INTO audit(occurred_at,action,job_id,detail) VALUES (?,?,?,?)', (now(), action, job_id, detail))
+    at = now()
+    cursor = db.execute('INSERT INTO audit(occurred_at,action,job_id,detail) VALUES (?,?,?,?)',
+                        (at, action, job_id, detail))
+    return {'at': at, 'seq': browser_integer(cursor.lastrowid), 'action': action}
 
+
+# Legacy inventory migration writes directly to the catalog. Research CSV uses read_intake_csv.
 def parse_csv(data):
     if len(data) > MAX_BYTES:
         raise ValueError('CSV ist größer als 20 MB')
@@ -145,6 +248,17 @@ def parse_csv(data):
         raise ValueError('Leere CSV wird nicht importiert')
     return result
 
+
+def stored_fields(research_json, personal_json):
+    """An incomplete join is a read error, never a new or missing listing."""
+    if personal_json is None:
+        raise ValueError('Unvollständige Stelle im Arbeitsbestand. Persönliche Angaben fehlen.')
+    research, personal = strict_json(research_json), strict_json(personal_json)
+    validate_research_record(research)
+    validate_personal_record(personal)
+    return research, personal
+
+
 class CSVImportConflict(ValueError):
     def __init__(self, preview):
         super().__init__('CSV-Konflikte: Vorschau prüfen und explizit entscheiden; nichts importiert')
@@ -154,17 +268,24 @@ class CSVImportConflict(ValueError):
 def csv_import_preview(db, data, rows=None, *, target_path=None):
     """Read-only plan. The token binds approval to input bytes and target research."""
     rows = parse_csv(data) if rows is None else rows
-    existing = {} if db is None else {
-        r[0]: (r[1], r[2]) for r in db.execute('SELECT id,research,version FROM jobs')}
+    ignored_personal_rows = 0
     conflicts, new_ids, unchanged_ids, snapshot = [], [], [], []
     for row in rows:
         rid = row['id']
-        old = existing.get(rid)
-        snapshot.append([rid, old])
+        # A one-row import need not load every private draft into memory.
+        # A missing personal record must never make an existing ID look new.
+        old = None if db is None else db.execute(
+            'SELECT j.research, j.version, p.payload FROM jobs j '
+            'LEFT JOIN personal p ON p.job_id=j.id WHERE j.id=?', (rid,)).fetchone()
+        # Personal text is never proposed, exposed or bound into the research
+        # snapshot. Count differences so a personal-only edit is not mistaken for an import.
+        snapshot.append([rid, old[:2] if old else None])
         if old is None:
             new_ids.append(rid)
             continue
-        research = json.loads(old[0])
+        research, personal = stored_fields(old[0], old[2])
+        if any(personal.get(key, '') != row[key] for key in PERSONAL):
+            ignored_personal_rows += 1
         changes = {k: {'current': research.get(k, ''), 'incoming': row[k]}
                    for k in CSV_RESEARCH if research.get(k, '') != row[k]}
         if changes:
@@ -176,90 +297,116 @@ def csv_import_preview(db, data, rows=None, *, target_path=None):
     token = hashlib.sha256(dump([target, hashlib.sha256(data).hexdigest(), snapshot]).encode()).hexdigest()
     return {'kind': 'csv_import_preview', 'read_only': True, 'preview_token': token,
             'rows': len(rows), 'new_ids': new_ids, 'unchanged_ids': unchanged_ids,
+            'ignored_personal_rows': ignored_personal_rows,
             'conflicts': conflicts, 'personal_existing': 'preserved', 'deadline_existing': 'preserved'}
 
 
+def csv_import_counts(preview, *, accept_preview, keep_existing):
+    """Apply the same decision to the CLI preflight and the locked preview."""
+    if accept_preview is not None and accept_preview != preview['preview_token']:
+        raise CSVImportConflict(preview)  # Reject stale approval even if a conflict disappeared.
+    conflicts = len(preview['conflicts'])
+    if conflicts and not (accept_preview or keep_existing):
+        raise CSVImportConflict(preview)
+    counts = {
+        'rows': preview['rows'],
+        'added': len(preview['new_ids']),
+        'updated': 0 if keep_existing else conflicts,
+        'unchanged': len(preview['unchanged_ids']),
+    }
+    if keep_existing and conflicts:
+        counts['skipped'] = conflicts
+    return counts
+
+
+def backup_before_import(dbfile):
+    """A separate reader sees the committed state while the importer holds the write lock."""
+    if not dbfile:
+        raise ValueError('Rechercheändernder CSV-Import benötigt eine dateibasierte Datenbank für die Vorsicherung')
+    directory = Path(dbfile).parent / 'backups'
+    directory.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(directory, 0o700)
+    stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')
+    target = directory / f'before-import-{stamp}-{secrets.token_hex(4)}.sqlite3'
+    # Calling backup on the writing connection can deadlock.
+    with closing(sqlite3.connect(Path(dbfile).resolve().as_uri() + '?mode=ro', uri=True)) as source:
+        backup(source, target)
+    return target.name
+
+
 def import_csv(db, data, source_name='CSV', *, accept_preview=None, keep_existing=False):
-    rows = parse_csv(data)  # Validate the complete immutable input before any write.
+    """Recheck the file and target in one transaction before applying a legacy inventory."""
+    rows = parse_csv(data)
     if accept_preview is not None and keep_existing:
         raise ValueError('Entweder Vorschau übernehmen oder vorhandene Recherche behalten')
     if db.in_transaction:
         raise ValueError('CSV-Import benötigt eine eigene Transaktion')
-    added = updated = unchanged = skipped = 0
-    backup_name = None
+
     with db:
-        db.execute('BEGIN IMMEDIATE')  # Recheck and backup with other writers excluded.
-        version = db.execute('PRAGMA user_version').fetchone()[0]
-        actual = dict(db.execute("SELECT name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"))
-        if not ((version == 0 and not actual) or
-                (version == 1 and actual == SCHEMA_V1) or (version == 2 and actual == SCHEMA)):
-            raise ValueError('Unbekannte Datenbankversion oder unerwartetes Schema; keine Änderung')
-        preview = csv_import_preview(db if actual else None, data, rows,
-                                     target_path=db.execute('PRAGMA database_list').fetchone()[2] or None)
-        if accept_preview is not None and accept_preview != preview['preview_token']:
-            raise CSVImportConflict(preview)  # Even if a conflict disappeared in the meantime.
-        if preview['conflicts'] and not (accept_preview or keep_existing):
-            raise CSVImportConflict(preview)
-        changes = bool(preview['new_ids'] or (preview['conflicts'] and not keep_existing))
-        if not changes:
-            result = {'rows':len(rows),'added':0,'updated':0,'unchanged':len(preview['unchanged_ids'])}
-            if preview['conflicts']:result['skipped'] = len(preview['conflicts'])
-            return result  # True no-op: no migration, audit entry or backup.
-        existing_count = db.execute('SELECT COUNT(*) FROM jobs').fetchone()[0] if actual else 0
-        if existing_count or version == 1:
-            dbfile = db.execute('PRAGMA database_list').fetchone()[2]
-            if not dbfile:
-                raise ValueError('Rechercheändernder CSV-Import benötigt eine dateibasierte Datenbank für die Vorsicherung')
-            directory = Path(dbfile).parent / 'backups'
-            directory.mkdir(mode=0o700,exist_ok=True)
-            os.chmod(directory,0o700)
-            target = directory / ('before-import-'+datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')+'-'+secrets.token_hex(4)+'.sqlite3')
-            # Backing up the writing connection here can deadlock. A separate reader
-            # sees the committed pre-import state, stable under our RESERVED lock.
-            source = sqlite3.connect(Path(dbfile).resolve().as_uri()+'?mode=ro',uri=True)
-            try:backup(source,target)
-            finally:source.close()
-            backup_name = target.name
+        db.execute('BEGIN IMMEDIATE')
+        version = working_schema(db)
+        dbfile = db.execute('PRAGMA database_list').fetchone()[2]
+        preview = csv_import_preview(db if version else None, data, rows, target_path=dbfile or None)
+        counts = csv_import_counts(preview, accept_preview=accept_preview, keep_existing=keep_existing)
+        if not (counts['added'] or counts['updated']):
+            return counts  # No migration, audit entry or backup.
+
+        existing = version and db.execute('SELECT 1 FROM jobs LIMIT 1').fetchone()
+        backup_name = backup_before_import(dbfile) if existing or version == 1 else None
         if version == 0:
-            for statement in SCHEMA.values():db.execute(statement)
+            for statement in SCHEMA.values():
+                db.execute(statement)
             db.execute('PRAGMA user_version=2')
         elif version == 1:
             db.execute(SCHEMA['snippets'])
             db.execute('PRAGMA user_version=2')
+
+        # Only the preview computed under this lock determines which IDs to write.
+        new_ids = set(preview['new_ids'])
+        update_ids = set() if keep_existing else {item['id'] for item in preview['conflicts']}
         for row in rows:
             rid = row['id']
-            research = {k:row[k] for k in CSV_RESEARCH}
-            old = db.execute('SELECT research FROM jobs WHERE id=?', (rid,)).fetchone()
-            if not old:
-                db.execute('INSERT INTO jobs(id,research,updated_at) VALUES (?,?,?)', (rid,dump(research),now()))
-                # Initial migration only, not proof these values were written by the user.
-                db.execute('INSERT INTO personal(job_id,payload,updated_at) VALUES (?,?,?)', (rid,dump({k:row[k] for k in PERSONAL}),now()))
-                added += 1
-            elif {k:json.loads(old['research']).get(k,'') for k in CSV_RESEARCH} != research:
-                if keep_existing:
-                    skipped += 1
-                    continue
-                db.execute('UPDATE jobs SET research=?,version=version+1,updated_at=? WHERE id=?', (dump({**json.loads(old['research']),**research}),now(),rid))
-                updated += 1
+            if rid not in new_ids and rid not in update_ids:
+                continue
+            research = {key: row[key] for key in CSV_RESEARCH}
+            if rid in new_ids:
+                personal = {key: row[key] for key in PERSONAL}
+                db.execute('INSERT INTO jobs(id,research,updated_at) VALUES (?,?,?)',
+                           (rid, dump(research), now()))
+                db.execute('INSERT INTO personal(job_id,payload,updated_at) VALUES (?,?,?)',
+                           (rid, dump(personal), now()))
             else:
-                unchanged += 1
-        db.execute('INSERT INTO imports(imported_at,source_name,sha256,row_count,added,updated) VALUES (?,?,?,?,?,?)',
-                   (now(),Path(source_name).name,hashlib.sha256(data).hexdigest(),len(rows),added,updated))
-        log(db,'csv_import',detail=dump({'rows':len(rows),'added':added,'updated':updated,'unchanged':unchanged,'skipped':skipped,'personal_existing':'preserved','missing_ids':'retained','pre_import_backup':backup_name,'accepted_preview':accept_preview}))
-    result = {'rows':len(rows),'added':added,'updated':updated,'unchanged':unchanged}
-    if skipped:result['skipped'] = skipped
-    if backup_name:result['pre_import_backup'] = backup_name
-    return result
+                previous, revision = db.execute('SELECT research,version FROM jobs WHERE id=?', (rid,)).fetchone()
+                browser_integer(revision + 1)
+                # Retain fields outside the 26-column CSV, including deadline evidence.
+                merged = {**json.loads(previous), **research}
+                db.execute('UPDATE jobs SET research=?,version=version+1,updated_at=? WHERE id=?',
+                           (dump(merged), now(), rid))
+
+        imported = db.execute(
+            'INSERT INTO imports(imported_at,source_name,sha256,row_count,added,updated) VALUES (?,?,?,?,?,?)',
+            (now(), Path(source_name).name, hashlib.sha256(data).hexdigest(),
+             counts['rows'], counts['added'], counts['updated']))
+        browser_integer(imported.lastrowid)
+        log(db, 'csv_import', detail=dump({
+            **counts, 'skipped': counts.get('skipped', 0), 'personal_existing': 'preserved',
+            'missing_ids': 'retained', 'pre_import_backup': backup_name, 'accepted_preview': accept_preview,
+        }))
+    if backup_name:
+        counts['pre_import_backup'] = backup_name
+    return counts
+
 
 def jobs(db):
+    """Join both halves of a job for the owner. Shared research uses export_research."""
     rows = db.execute('SELECT j.*, p.payload, p.version AS personal_version '
-                      'FROM jobs j JOIN personal p ON p.job_id=j.id ORDER BY j.id')
+                      'FROM jobs j LEFT JOIN personal p ON p.job_id=j.id ORDER BY j.id')
     result = []
     for row in rows:
-        personal = json.loads(row['payload'])
+        research, personal = stored_fields(row['research'], row['payload'])
         selection = personal_selection(personal)
         result.append({
-            'id': row['id'], 'research': json.loads(row['research']),
+            'id': row['id'], 'research': research,
             'research_version': row['version'], 'personal_version': row['personal_version'],
             'personal': {key: personal.get(key, '') for key in PERSONAL},
             'cover_letter_draft': personal.get('cover_letter_draft', ''),
@@ -268,8 +415,224 @@ def jobs(db):
         })
     return result
 
+
+def audit_detail(raw):
+    # Older saves used free text. Restoring a backup intentionally doesn't
+    # validate audit payloads, so none may be passed through to the browser.
+    try:
+        detail = json.loads(raw.decode('utf-8'), object_pairs_hook=unique_json_object)
+    except (ValueError, RecursionError):
+        return {}
+    return detail if isinstance(detail, dict) else {}
+
+
+def add_proposal_history(updates, seen, rid, detail):
+    pid = detail.get('proposal_id')
+    proposal = updates.get(pid) if type(pid) is int else None
+    if not proposal or proposal['job_id'] != rid:
+        return
+    if pid in seen:
+        proposal.pop('before', None)  # Multiple acceptance records are ambiguous.
+        return
+    seen.add(pid)
+    if type(detail.get('base_version')) is not int or detail['base_version'] != proposal['base_version']:
+        return
+    patch = proposal['patch']
+    try:
+        before = strings(detail.get('before'), set(patch) - {'evidence', 'added_on'}, historical=True)
+        dump(before).encode('utf-8')  # Reject unpaired surrogates decoded from JSON escapes.
+    except ValueError:
+        return
+    if all(patch[key] != value for key, value in before.items()):
+        proposal['before'] = before
+
+
+def correction_marker(value):
+    return isinstance(value, str) and re.fullmatch(r'EDIT-[0-9A-F]{16}', value) is not None
+
+
+def add_workspace_history(db, snapshot):
+    """Project the audit into the UI snapshot only, under its existing read lock."""
+    for job in snapshot['jobs']:
+        job['activity'] = []
+    updates = {p['id']: p for p in snapshot['proposals']
+               if p['state'] == 'accepted' and p['base_version'] > 0}
+    by_id = {p['id']: p for p in snapshot['proposals']}
+    seen_updates = set()
+    current = {job['id']: job for job in snapshot['jobs']}
+    seen_corrections = set()
+    seen_creations = set()
+    # Reverse insertion order also disambiguates writes within the same second.
+    # Read unvalidated text as bytes to isolate even malformed UTF-8 to its row.
+    rows = db.execute("""
+        SELECT a.id, a.action, j.id, CAST(a.occurred_at AS BLOB), CAST(a.detail AS BLOB)
+        FROM audit a JOIN jobs j ON j.id = a.job_id
+        WHERE a.action IN ('manual_create', 'personal_save', 'selection_save', 'proposal_accepted',
+                           'proposal_as_update', 'manual_research_correction')
+        ORDER BY a.id DESC
+    """)
+    for seq, action, rid, timestamp, raw in rows:
+        if action == 'manual_research_correction':
+            # Only identify the write that produced this exact version. Never
+            # return unvalidated audit text or attribute a later revision to it.
+            if rid in seen_corrections or rid not in current:
+                continue
+            seen_corrections.add(rid)
+            job, detail = current[rid], audit_detail(raw)
+            base, marker = detail.get('base_version'), detail.get('edit_id')
+            if type(base) is int and base+1 == job['research_version'] and correction_marker(marker):
+                job['last_correction_id'] = marker
+            continue
+        if action == 'proposal_accepted':
+            add_proposal_history(updates, seen_updates, rid, audit_detail(raw))
+            continue
+        if action == 'proposal_as_update':
+            link = audit_detail(raw)
+            source, update = link.get('original'), link.get('update')
+            if type(source) is int and type(update) is int and source < update:
+                old, new = by_id.get(source), by_id.get(update)
+                if (old and old['state'] == 'rejected' and old['base_version'] == 0
+                        and new and new['job_id'] == rid and new['base_version'] > 0
+                        and old['sources'] == new['sources'] and old['rationale'] == new['rationale']):
+                    old['update_id'] = update
+                    new['original_id'] = source
+            continue
+
+        job = current.get(rid)
+        if job is None or not 0 < seq < 2**53:
+            continue
+        recent = job['activity']
+        # A draft can outlive many later notes. Stop looking for its last edit
+        # once we have a validated changed-field record in this reverse scan.
+        find_draft = action == 'personal_save' and job['cover_letter_draft'] and 'last_draft_seq' not in job
+        if len(recent) >= ACTIVITY_LIMIT and action != 'manual_create' and not find_draft:
+            continue
+        try:
+            at = datetime.fromisoformat(timestamp.decode('ascii'))
+        except ValueError:
+            continue
+        if at.tzinfo is None:
+            continue
+        if action == 'manual_create':
+            # Keep the original creation order even after it leaves the short history.
+            if rid in seen_creations:
+                job.pop('manual_create_seq', None)  # Ambiguous audit.
+            else:
+                job['manual_create_seq'] = seq
+                seen_creations.add(rid)
+        event = {'action': action, 'at': at.isoformat(), 'seq': seq}
+        if action == 'personal_save':
+            fields = audit_detail(raw).get('fields')
+            if (isinstance(fields, list) and all(key in PERSONAL_EDIT_FIELDS for key in fields)
+                    and len(set(fields)) == len(fields)):
+                event['fields'] = fields
+                if find_draft and 'cover_letter_draft' in fields:
+                    job['last_draft_seq'] = seq
+        elif action == 'selection_save':
+            decision = audit_detail(raw).get('decision')
+            if decision in ('saved', 'pass', 'undecided'):
+                event['decision'] = decision
+        if len(recent) < ACTIVITY_LIMIT:
+            recent.append(event)
+
+
+def read_catalog_sidecar(database_path, suffix, limit):
+    """Read optional local metadata without following symlinks or opening devices."""
+    path = database_path.with_name(database_path.name + suffix)
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return None
+        # A concurrent replacement must not open a symlink or block on a pipe.
+        flags = getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+        with open(path, 'rb', opener=lambda filename, mode: os.open(filename, mode | flags)) as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                return None
+            raw = source.read(limit + 1)
+        if len(raw) > limit:
+            return None
+        document = strict_json(raw.decode('utf-8'))
+        if not isinstance(document, dict):
+            return None
+        label = document.get('label')
+        if (not isinstance(label, str) or len(label) > MAX_REVIEW_LIST_LABEL_LENGTH
+                or not label.strip() or not label.isprintable()):
+            return None
+        return document
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def load_review_list(database_path, current_jobs):
+    """Return a validated local list scoped to this catalog snapshot."""
+    document = read_catalog_sidecar(database_path, '.review-list.json', MAX_REVIEW_LIST_BYTES)
+    if not document or set(document) != {'label', 'ids'}:
+        return None
+    try:
+        ids = document['ids']
+        if not isinstance(ids, list) or not ids:
+            return None
+        selected_ids = {valid_id(rid) for rid in ids}
+        if len(selected_ids) != len(ids) or not selected_ids <= {job['id'] for job in current_jobs}:
+            return None
+    except (OSError, ValueError, RecursionError):
+        return None
+    return document
+
+
+def add_recommendations(database_path, current_jobs):
+    """Attach private research to the view only. Skip identities changed since matching."""
+    document = read_catalog_sidecar(database_path, '.recommendations.json', MAX_INTAKE_BYTES)
+    if not document or not isinstance(document.get('jobs'), dict):
+        return
+    ranks = set()
+    entries = document['jobs']
+    identity = ('employer', 'title', 'url')
+    for entry in entries.values():
+        if not isinstance(entry, dict) or set(entry) != {*identity, 'rank', 'note', 'sources'}:
+            return
+        rank, note, sources = entry['rank'], entry['note'], entry['sources']
+        if (type(rank) is not int or rank < 1 or rank in ranks
+                or not isinstance(note, str) or not note.strip()
+                or not isinstance(sources, list) or not all(map(valid_proposal_source_url, sources))):
+            return
+        ranks.add(rank)
+    for job in current_jobs:
+        entry = entries.get(job['id'])
+        if entry and all(entry[key] == job['research'].get(key) for key in identity):
+            job['recommendation'] = dict(label=document['label'], rank=entry['rank'],
+                                         note=entry['note'], sources=entry['sources'])
+
+
+def workspace_snapshot(db):
+    """Read the private browser view without mixing revisions from a concurrent CLI write."""
+    with db:
+        db.execute('BEGIN')
+        snapshot = {
+            'jobs': jobs(db),
+            'proposals': proposals(db),
+            'snippets': snippets(db),
+            'imports': [dict(row) for row in db.execute('SELECT * FROM imports ORDER BY id DESC LIMIT 10')],
+        }
+        add_workspace_history(db, snapshot)
+    return snapshot
+
+
+def add_catalog_context(snapshot, active):
+    """Derive filters, local links and private annotations after releasing the read lock."""
+    for job in snapshot['jobs']:
+        job['catalog'] = catalog_metadata(job['research'])
+        # A link must identify the file and job without exposing either in the URL.
+        local_key = active['file_key'] + '\0' + job['id']
+        job['local_ref'] = hashlib.sha256(local_key.encode()).hexdigest()[:32]
+    path = Path(active['path'])
+    review_list = load_review_list(path, snapshot['jobs'])
+    if review_list is not None:
+        snapshot['review_list'] = review_list
+    add_recommendations(path, snapshot['jobs'])
+
+
 def research_fingerprint(rid, version, research):
-    """Bind a CSV update to the research the exporter actually shared."""
+    """Bind a proposal to the exact research projection the exporter shared."""
     snapshot = sorted(shareable_research(research).items())
     return hashlib.sha256(dump([rid,version,snapshot]).encode()).hexdigest()
 
@@ -301,7 +664,7 @@ def viewer_favorite_ids(raw):
     if len(raw)>1024*1024:
         raise ValueError('Sternchen-Datei maximal 1 MB')
     try:
-        ids=json.loads(raw)
+        ids=strict_json(raw)
     except (ValueError,UnicodeError,RecursionError):
         raise ValueError('Sternchen-Datei muss ein JSON-Array mit IDs sein') from None
     if not isinstance(ids,list) or len(ids)>10000:
@@ -328,9 +691,10 @@ def copy_viewer_favorites(source, target, raw):
         with db:
             db.execute('BEGIN IMMEDIATE')
             for rid in report['matched_ids']:
-                row=db.execute('SELECT payload FROM personal WHERE job_id=?',(rid,)).fetchone()
+                row=db.execute('SELECT payload,version FROM personal WHERE job_id=?',(rid,)).fetchone()
                 payload=json.loads(row['payload'])
                 if payload.get('viewer_favorite')=='yes':continue
+                browser_integer(row['version'] + 1)
                 payload['viewer_favorite']='yes'
                 db.execute('UPDATE personal SET payload=?,version=version+1,updated_at=? WHERE job_id=?',(dump(payload),now(),rid))
                 changed.append(rid)
@@ -338,12 +702,16 @@ def copy_viewer_favorites(source, target, raw):
         return {**report,'added_ids':changed,'path':str(target),'active_unchanged':True}
     finally:db.close()
 
-class PersonalConflict(ValueError):
+class WriteConflict(ValueError):
+    """A valid write no longer matches the current workspace."""
+
+
+class PersonalConflict(WriteConflict):
     def __init__(self):
-        super().__init__('Zwischenzeitlich geändert oder unbekannte ID. Neu laden, bevor du speicherst.')
+        super().__init__('Zwischenzeitlich geändert oder unbekannte ID. Bitte den gespeicherten Stand prüfen.')
 
 
-def update_personal_fields(db, rid, version, changes, action, detail):
+def update_personal_fields(db, rid, version, changes, action):
     """Merge validated fields under the same version guard for catalog and editor writes."""
     valid_id(rid)
     if type(version) is not int or not 1 <= version < 2**63:
@@ -354,12 +722,19 @@ def update_personal_fields(db, rid, version, changes, action, detail):
                               (rid, version)).fetchone()
         if not existing:
             raise PersonalConflict()
-        personal = json.loads(existing['payload'])
-        personal.update(changes)
+        browser_integer(version + 1)
+        previous = json.loads(existing['payload'])
+        personal = {**previous, **changes}
+        # Compare inside the version guard. Never duplicate private text in the audit.
+        if action == 'selection_save':
+            detail = {'decision': personal_selection(personal)}
+        else:
+            detail = {'fields': [key for key in PERSONAL_EDIT_FIELDS
+                                 if key in changes and changes[key] != previous.get(key, '')]}
         db.execute('UPDATE personal SET payload=?,version=version+1,updated_at=? WHERE job_id=?',
                    (dump(personal), now(), rid))
-        log(db, action, rid, detail)
-    return version + 1
+        event = log(db, action, rid, dump(detail))
+    return version + 1, {**event, **detail}
 
 
 def save_selection(db, body):
@@ -367,9 +742,8 @@ def save_selection(db, body):
         raise ValueError('Auswahl benötigt genau ID, persönliche Version und Entscheidung')
     decision = body['decision']
     changes = selection_changes(decision)
-    version = update_personal_fields(db, body['id'], body['version'], changes,
-                                     'selection_save', 'Persönliche Auswahl gespeichert')
-    return {'id': body['id'], 'version': version, 'decision': decision}
+    version, event = update_personal_fields(db, body['id'], body['version'], changes, 'selection_save')
+    return {'id': body['id'], 'version': version, 'decision': decision, 'event': event}
 
 
 def save_personal(db, rid, payload, version, cover_letter_draft=None, favorite=None):
@@ -388,9 +762,8 @@ def save_personal(db, rid, payload, version, cover_letter_draft=None, favorite=N
         # Older editors echo favorite=False for declined jobs when saving other fields.
         if favorite:
             changes['declined'] = 'no'
-    version = update_personal_fields(db, rid, version, changes, 'personal_save',
-                                     'Persönliche Felder lokal gespeichert')
-    return {'version': version}
+    version, event = update_personal_fields(db, rid, version, changes, 'personal_save')
+    return {'id': rid, 'version': version, 'event': event}
 
 class DuplicateWarning(ValueError):
     def __init__(self, matches):
@@ -398,7 +771,9 @@ class DuplicateWarning(ValueError):
         self.matches = matches
 
 def identity_text(text):
-    return ' '.join(text.casefold().split())
+    # Different keyboards can express the same accent with one or several
+    # characters. Normalize only the comparison key. Accents remain significant.
+    return normalize('NFC', ' '.join(text.casefold().split()))
 
 def identity_url(url):
     if not url:
@@ -407,97 +782,138 @@ def identity_url(url):
     # Warning only: ignore scheme and trailing slash, preserve path case and query.
     return (p.netloc.casefold(),p.path.rstrip('/'),p.query)
 
+def identity_signals(fields):
+    if fields.get('url'):
+        yield 'gleicher Anzeigenlink', identity_url(fields['url'])
+    employer = identity_text(fields.get('employer', ''))
+    title = identity_text(fields.get('title', ''))
+    if employer and title:
+        yield 'gleicher Arbeitgeber und Titel', (employer, title)
+
+
 def duplicate_reasons(fields, other):
-    reasons=[]
-    if fields.get('url') and identity_url(fields['url']) == identity_url(other.get('url','')):
-        reasons.append('gleicher Anzeigenlink')
-    employer=identity_text(fields.get('employer',''));title=identity_text(fields.get('title',''))
-    if employer and title and employer==identity_text(other.get('employer','')) and title==identity_text(other.get('title','')):
-        reasons.append('gleicher Arbeitgeber und Titel')
-    return reasons
+    other_signals = set(identity_signals(other))
+    return [reason for reason, key in identity_signals(fields) if (reason, key) in other_signals]
 
-def duplicate_matches(db, fields, exclude_id=None):
-    matches=[]
-    for row in db.execute('SELECT id,research FROM jobs ORDER BY id'):
-        if row['id'] == exclude_id:
-            continue
-        r=json.loads(row['research']);reasons=duplicate_reasons(fields,r)
-        if reasons:
-            matches.append({'id':row['id'],'employer':r.get('employer',''),'title':r.get('title',''),'reasons':reasons})
-    return matches
 
-def check_duplicates(matches, confirmed_duplicates=None):
+class DuplicateIndex:
+    """One read of the catalog per snapshot. Never cache across transactions."""
+
+    def __init__(self, jobs_by_id):
+        self.jobs = jobs_by_id
+        self.by_signal = {}
+        for rid, (research, _) in jobs_by_id.items():
+            for signal in identity_signals(research):
+                self.by_signal.setdefault(signal, []).append(rid)
+
+    def matches(self, fields, exclude_id=None, *, offer_update=False):
+        reasons = {}
+        for signal in identity_signals(fields):
+            for rid in self.by_signal.get(signal, ()):
+                if rid != exclude_id:
+                    reasons.setdefault(rid, []).append(signal[0])
+        matches = []
+        for rid in sorted(reasons):
+            saved, version = self.jobs[rid]
+            row = {'id': rid, 'employer': saved.get('employer', ''), 'title': saved.get('title', ''),
+                   'reasons': reasons[rid], 'research_version': version}
+            if offer_update:
+                row['update_fields'] = list(update_options(fields, saved))
+            matches.append(row)
+        return matches
+
+
+def research_by_id(db):
+    return {rid: (json.loads(raw), version)
+            for rid, raw, version in db.execute('SELECT id,research,version FROM jobs ORDER BY id')}
+
+
+def duplicate_matches(db, fields, exclude_id=None, *, offer_update=False):
+    return DuplicateIndex(research_by_id(db)).matches(fields, exclude_id, offer_update=offer_update)
+
+
+def check_duplicates(matches, confirmed_duplicates=None, confirmed_versions=None):
     confirmed_duplicates = [] if confirmed_duplicates is None else confirmed_duplicates
     if not isinstance(confirmed_duplicates,list) or any(not isinstance(x,str) for x in confirmed_duplicates) or len(set(confirmed_duplicates)) != len(confirmed_duplicates):
         raise ValueError('Ungültige Dublettenbestätigung')
     ids=sorted(x['id'] for x in matches)
-    if ids != sorted(confirmed_duplicates):
+    if confirmed_versions is not None and (not isinstance(confirmed_versions, dict) or
+                                           any(type(v) is not int for v in confirmed_versions.values())):
+        raise ValueError('Ungültige Versionsangaben zu möglichen Dubletten')
+    versions = {match['id']: match['research_version'] for match in matches} if confirmed_versions is not None else None
+    if ids != sorted(confirmed_duplicates) or versions != confirmed_versions:
         if matches: raise DuplicateWarning(matches)
         raise ValueError('Dublettenstand hat sich geändert. Erneut ohne Bestätigung prüfen.')
     return ids
 
-def create_manual(db, fields, confirmed_duplicates=None, *, language='de'):
-    # Only the initial, app-authored labels are localized. Existing records
-    # and the person's own entries are never rewritten when the UI switches.
-    if language not in ('de', 'en'):
-        raise ValueError('Nicht unterstützte Sprache')
-    if language == 'en':
-        status, availability = 'Collected', 'Unverified'
-        evidence = 'Entered manually. The posting and requirements have not been independently verified.'
-        missing_link = ' No source link provided.'
-    else:
-        status, availability = 'Gesammelt', 'Ungeprüft'
-        evidence = 'Manuell erfasst; Anzeige und Anforderungen nicht unabhängig geprüft.'
-        missing_link = ' Kein Quellenlink hinterlegt.'
-    strings(fields, (*MANUAL_FIELDS, *MANUAL_OPTIONAL_RESEARCH, 'followup_on'))
+class FutureCheckDate(ValueError):
+    """Report the exact calendar that rejected a check, even near midnight."""
+    def __init__(self, message, today):
+        super().__init__(message)
+        self.calendar = {'calendar_today': today.isoformat(), 'calendar_timezone': calendar_timezone()}
+
+
+def validate_manual_deadline(patch):
+    """Only the employer deadline is attested here, never the listing as a whole."""
+    url, checked = patch.get('deadline_source_url', ''), patch.get('deadline_checked_on', '')
+    if url and not valid_proposal_source_url(url):
+        raise ValueError('Frist braucht einen gültigen http(s)-Quellenlink')
+    validate_deadline_patch(patch, [{'url':url, 'checked_at':checked}])
+    if checked:
+        today = calendar_today()
+        if checked > today.isoformat():
+            raise FutureCheckDate('Frist-Prüftag darf nicht in der Zukunft liegen', today)
+
+
+def create_manual(db, fields, confirmed_duplicates=None, confirmed_versions=None, *, local_id=None, language='de'):
+    """Reserve a random local ID before sending the form so a lost response can
+    be checked by identity. Old clients can still ask the server for an ID."""
+    if local_id is not None and (not isinstance(local_id, str) or
+                                 not re.fullmatch(r'LOCAL-[A-F0-9]{16}', local_id)):
+        raise ValueError('Ungültige ID für eine manuell erfasste Stelle')
+    strings(fields, (*MANUAL_FIELDS, *MANUAL_OPTIONAL_RESEARCH, *PERSONAL))
     if not set(MANUAL_FIELDS) <= fields.keys():
         raise ValueError('Manuelle Erfassung benötigt die dokumentierten Grundfelder')
     fields = {k:(v if k in ('notes','next_step') else v.strip()) for k,v in fields.items()}
     if not fields['employer'] or not fields['title']:
         raise ValueError('Arbeitgeber und Titel sind erforderlich')
-    followup_on=fields.get('followup_on','')
-    if followup_on and valid_calendar_day(followup_on,'Wiedervorlage').year < 1000:
-        raise ValueError('Wiedervorlage benötigt ein Jahr zwischen 1000 und 9999')
-    if confirmed_duplicates is None:
-        confirmed_duplicates = []
-    if not isinstance(confirmed_duplicates,list) or any(not isinstance(x,str) for x in confirmed_duplicates) or len(set(confirmed_duplicates)) != len(confirmed_duplicates):
-        raise ValueError('Ungültige Dublettenbestätigung')
+    validate_manual_deadline(fields)
+    for key, label in (('followup_on', 'Wiedervorlage'), ('applied_on', 'Bewerbungsdatum')):
+        value = fields.get(key, '')
+        if value and valid_calendar_day(value, label).year < 1000:
+            raise ValueError(f'{label} benötigt ein Jahr zwischen 1000 und 9999')
     # Hold a short write lock so warning and insertion use the same current state.
     with db:
         db.execute('BEGIN IMMEDIATE')
-        ids=check_duplicates(duplicate_matches(db,fields),confirmed_duplicates)
-        rid='LOCAL-'+secrets.token_hex(8).upper()
-        research=dict.fromkeys(CSV_RESEARCH,'')
-        research.update({k:fields[k] for k in ('employer','title','url','location','employment')})
-        research.update({k: fields[k] for k in MANUAL_OPTIONAL_RESEARCH if k in fields})
-        research.update({'availability':availability,'added_on':today_berlin().isoformat(),
-                         'evidence':evidence + ('' if fields['url'] else missing_link)})
-        personal=dict.fromkeys(PERSONAL,'')
-        personal.update({k:fields[k] for k in ('priority','notes','next_step')})
-        personal['application_status']=status
-        personal['followup_on']=followup_on
+        rid = local_id or 'LOCAL-' + secrets.token_hex(8).upper()
+        if db.execute('SELECT 1 FROM jobs WHERE id=? UNION ALL SELECT 1 FROM proposals WHERE job_id=? LIMIT 1',
+                      (rid, rid)).fetchone():
+            raise IntakeConflict('Die Stellen-ID ist bereits belegt. Bitte den gespeicherten Stand prüfen.')
+        ids=check_duplicates(duplicate_matches(db,fields,offer_update=True),confirmed_duplicates,confirmed_versions)
+        research, personal = manual_records(fields, calendar_today().isoformat(), language)
         db.execute('INSERT INTO jobs(id,research,updated_at) VALUES (?,?,?)',(rid,dump(research),now()))
         db.execute('INSERT INTO personal(job_id,payload,updated_at) VALUES (?,?,?)',(rid,dump(personal),now()))
         log(db,'manual_create',rid,dump({'duplicate_ids_explicitly_confirmed':ids,'provenance':'manual_unverified'}))
     return {'id':rid,'created':True}
 
-def correct_research(db, rid, version, patch, reason, confirmed_duplicates=None, review=None):
+def correct_research(db, rid, version, patch, reason, confirmed_duplicates=None, review=None, *,
+                     confirmed_versions=None, edit_id=None, language='de'):
     """Manual research edit; optional user-reported source check, never automatic verification."""
     valid_id(rid);strings(patch,CORRECTION_FIELDS)
+    if edit_id is not None and not correction_marker(edit_id):
+        raise ValueError('Ungültige Kennung für Korrektur')
     if type(version) is not int or version<1 or (not patch and review is None):
         raise ValueError('Rechercheversion und Korrektur oder Quellenprüfung erforderlich')
     if review is not None:
         strings(review, ('url','checked_on'))
-        if set(review) != {'url','checked_on'} or not valid_url(review['url']):
+        if set(review) != {'url','checked_on'} or not valid_proposal_source_url(review['url']):
             raise ValueError('Quellenprüfung braucht einen http(s)-Quellenlink und Prüftag')
-        valid_calendar_day(review['checked_on'], 'Prüftag')
-        if review['checked_on'] > today_berlin().isoformat():
-            raise ValueError('Prüftag darf nicht in der Zukunft liegen')
-    # A manual deadline assertion supplies its own source evidence, like a proposal.
-    validate_deadline_patch(patch, [{'url':patch.get('deadline_source_url',''),
-                                    'checked_at':patch.get('deadline_checked_on','')}])
-    if patch.get('deadline_checked_on','') > today_berlin().isoformat():
-        raise ValueError('Frist-Prüftag darf nicht in der Zukunft liegen')
+        if valid_calendar_day(review['checked_on'], 'Prüftag').year < 1000:
+            raise ValueError('Prüftag benötigt ein Jahr zwischen 1000 und 9999')
+        today = calendar_today()
+        if review['checked_on'] > today.isoformat():
+            raise FutureCheckDate('Prüftag darf nicht in der Zukunft liegen', today)
+    validate_manual_deadline(patch)
     if not isinstance(reason,str) or not reason.strip() or len(reason)>2000 or '\x00' in reason:
         raise ValueError('Kurze Korrekturbegründung erforderlich (maximal 2000 Zeichen)')
     patch={k:(v.strip() if k!='requirements' else v) for k,v in patch.items()}
@@ -507,46 +923,61 @@ def correct_research(db, rid, version, patch, reason, confirmed_duplicates=None,
         db.execute('BEGIN IMMEDIATE')
         current=db.execute('SELECT research,version FROM jobs WHERE id=?',(rid,)).fetchone()
         if current is None or current['version']!=version:
-            raise ValueError('Recherche zwischenzeitlich geändert oder unbekannte ID. Eingabe sichern und neu laden.')
+            raise WriteConflict('Recherche zwischenzeitlich geändert oder unbekannte ID. Bitte Stand prüfen.')
         previous=json.loads(current['research'])
         changes={k:v for k,v in patch.items() if v!=previous.get(k,'')}
-        if not changes and review is None:return {'id':rid,'version':version,'changed':False}
+        receipt={'id':rid,**({'edit_id':edit_id} if edit_id else {})}
+        if not changes and review is None:return {**receipt,'version':version,'changed':False}
+        browser_integer(version + 1)
         merged={**previous,**changes}
-        duplicates=check_duplicates(duplicate_matches(db,merged,rid),confirmed_duplicates)
-        note=(f'Manuelle Korrektur am {today_berlin().isoformat()}: '+(', '.join(changes) or 'Angaben unverändert')+'. '+reason.strip()+
-              '\nKeine unabhängige Quellenprüfung. Frühere Belege gelten nicht automatisch für korrigierte Angaben.'+
-              (' Bisheriger allgemeiner Prüftag: '+previous['checked_on']+'.' if previous.get('checked_on') else ''))
-        if set(changes) & set(DEADLINE) and any(previous.get(k,'') for k in DEADLINE):
-            note+='\nFrühere Fristangaben (historisch): '+dump({k:previous.get(k,'') for k in DEADLINE})
-        if review is not None:
-            note=(f'Eigene Quellenprüfung dokumentiert am {today_berlin().isoformat()}. '
-                  f'Quelle: {review["url"]} · geprüft am {review["checked_on"]}.\n'
-                  f'Prüfumfang / Beleg / Grenzen: {reason.strip()}\n'
-                  'Angaben der bearbeitenden Person; nicht automatisch oder unabhängig verifiziert.\n\n'+note)
-        merged['evidence']=note+('\n\nFrühere Belegnotizen:\n'+previous['evidence'] if previous.get('evidence') else '')
-        merged['checked_on']=review['checked_on'] if review is not None else ''
-        strings(merged,RESEARCH)  # Fail without truncating an already long evidence history.
+        duplicates=check_duplicates(duplicate_matches(db,merged,rid),confirmed_duplicates,confirmed_versions)
+        merged.update(correction_provenance(
+            previous, changes, reason.strip(), review, calendar_today().isoformat(), language))
+        # New values were validated above. An unrelated old link must not
+        # prevent correction of another field. Never truncate the history.
+        strings(merged, RESEARCH, historical=True)
         db.execute('UPDATE jobs SET research=?,version=version+1,updated_at=? WHERE id=?',(dump(merged),now(),rid))
         log(db,'manual_research_correction',rid,dump({'base_version':version,'reason':reason.strip(),
+            **({'edit_id':edit_id} if edit_id else {}),
             'before':{k:previous.get(k,'') for k in changes},'after':changes,
             'duplicate_ids_explicitly_confirmed':duplicates,'source_review':review,
             'previous_checked_on':previous.get('checked_on',''),'checked_on':merged['checked_on']}))
-    return {'id':rid,'version':version+1,'changed':True}
+    return {**receipt,'version':version+1,'changed':True}
 
 def validate_proposal_document(document, *, staged_day=None):
-    if not isinstance(document,dict) or set(document) != {'schema_version','proposals'} or type(document['schema_version']) is not int or document['schema_version'] != 1:
-        raise ValueError('Vorschlagsschema muss Version 1 sein')
+    if isinstance(document, dict):
+        if document.get('kind') == 'research_snapshot':
+            raise ValueError('Rechercheauszug erkannt. Nutze das JSON-Beispiel, um daraus Änderungen mit Quellen vorzuschlagen.')
+        if document.get('kind') == 'local_editor_copy':
+            raise ValueError('Eingabekopie erkannt. Übertrage die gewünschten Angaben von Hand in den passenden Editor.')
+        if set(document) == {'schema_version', 'exported_at', 'jobs'}:
+            raise ValueError('Privater Stellenexport erkannt. Für Recherchevorschläge bitte das JSON-Beispiel verwenden.')
+    if (not isinstance(document,dict) or set(document) != {'schema_version','proposals'}
+            or type(document['schema_version']) is not int or document['schema_version'] not in (1, 2)):
+        raise ValueError('Vorschlagsschema muss Version 1 oder 2 sein')
+    # Version 1 stays readable, including earlier decisions in backups.
+    # CSV and version 2 share an explicit base for each entry.
+    fields = {'id','base_version','research','sources','rationale'}
+    fingerprinted = document['schema_version'] == 2
+    if fingerprinted:
+        fields.add('base_fingerprint')
     entries = document['proposals']
     if not isinstance(entries, list) or not 1 <= len(entries) <= MAX_PROPOSALS:
         raise ValueError('1–100 Vorschläge pro Datei erlaubt')
     seen = set()
     clean = []
-    latest_day = staged_day if staged_day is not None else today_berlin()
-    date_limit = (' darf nicht nach dem Tag der Vormerkung liegen' if staged_day is not None
-                  else ' darf nicht in der Zukunft liegen (Europe/Berlin)')
+    latest_day = staged_day if staged_day is not None else calendar_today()
+    def date_limit(field):
+        if staged_day is not None:
+            return ValueError(field+' darf nicht nach dem Tag der Vormerkung liegen')
+        return FutureCheckDate(field+f' darf nicht in der Zukunft liegen ({calendar_timezone()})', latest_day)
     for p in entries:
-        if not isinstance(p, dict) or set(p) != {'id','base_version','research','sources','rationale'}:
+        if not isinstance(p, dict) or set(p) != fields:
+            if fingerprinted:
+                raise ValueError('Felder für Version 2: id, base_version, base_fingerprint, research, sources, rationale')
             raise ValueError('Vorschlagsfelder: id, base_version, research, sources, rationale')
+        if fingerprinted and not isinstance(p['base_fingerprint'], str):
+            raise ValueError('base_fingerprint muss Text sein. Bei neuen Stellen leer lassen.')
         rid = valid_id(p['id'])
         if rid in seen:
             raise ValueError('Doppelte ID in Vorschlagsdatei')
@@ -567,16 +998,23 @@ def validate_proposal_document(document, *, staged_day=None):
             if not source['checked_at']:
                 raise ValueError('Tatsächlichen historischen Quellen-Prüftag in checked_at angeben (YYYY-MM-DD)')
             try:
-                # JSON originally accepted unpadded month/day; keep historical
-                # agent documents usable. The new CSV format is strict.
-                checked_date = datetime.strptime(source['checked_at'],'%Y-%m-%d').date()
+                # The original JSON contract allowed unpadded month and day.
+                checked_date = (valid_calendar_day(source['checked_at'], 'checked_at') if fingerprinted else
+                                datetime.strptime(source['checked_at'],'%Y-%m-%d').date())
             except (ValueError,TypeError):
                 raise ValueError('Quellendatum in checked_at benötigt einen Kalendertag (YYYY-MM-DD)') from None
+            if staged_day is None and checked_date.year < 1000:
+                raise ValueError('Quellen-Prüfdatum benötigt ein Jahr zwischen 1000 und 9999')
             if checked_date > latest_day:
-                raise ValueError('Quellen-Prüfdatum'+date_limit)
+                raise date_limit('Quellen-Prüfdatum')
         for field in ('checked_on','added_on'):
-            if patch.get(field) and valid_calendar_day(patch[field],field) > latest_day:
-                raise ValueError(field+date_limit)
+            if not patch.get(field):
+                continue
+            day = valid_calendar_day(patch[field], field)
+            if staged_day is None and day.year < 1000:
+                raise ValueError(field+' benötigt ein Jahr zwischen 1000 und 9999')
+            if day > latest_day:
+                raise date_limit(field)
         validate_deadline_patch(patch, sources)
         # SQLite and the browser both need UTF-8 text, including strings decoded from JSON escapes.
         dump(p).encode('utf-8')
@@ -597,10 +1035,11 @@ def read_intake_csv(text):
     reader = csv.DictReader(io.StringIO(text,newline=''),strict=True)
     required = set(INTAKE_CSV_REQUIRED)
     allowed = required | {'base_fingerprint'} | set(INTAKE_CSV_RESEARCH)
-    document = {'schema_version':1,'proposals':[]}
-    fingerprints = {}
+    document = {'schema_version':2,'proposals':[]}
     try:
         headers = reader.fieldnames or []
+        if headers == list(FIELDS):
+            raise ValueError('Private Stellentabelle erkannt. Nutze das CSV-Beispiel für Recherchevorschläge. Für den Bestandsimport siehe Handbuch.')
         if len(headers) != len(set(headers)):
             raise ValueError('CSV enthält doppelte Spaltenüberschriften')
         if set(headers) - allowed:
@@ -619,17 +1058,16 @@ def read_intake_csv(text):
             if not row['checked_at'].strip():
                 raise ValueError(f'CSV-Zeile {line}: Tatsächlichen historischen Quellen-Prüftag in checked_at angeben (YYYY-MM-DD)')
             valid_calendar_day(row['checked_at'],f'Quellendatum in CSV-Zeile {line} (checked_at)')
-            rid = row['id']
-            fingerprints[rid] = row.get('base_fingerprint','')
             document['proposals'].append({
-                'id':rid,'base_version':int(row['base_version']),
+                'id':row['id'],'base_version':int(row['base_version']),
+                'base_fingerprint':row.get('base_fingerprint',''),
                 'research':{key:row[key] for key in INTAKE_CSV_RESEARCH if row.get(key,'').strip()},
                 'sources':[{'url':row['source_url'],'checked_at':row['checked_at'],'note':row['source_note']}],
                 'rationale':row['rationale'],
             })
     except csv.Error:
         raise ValueError(f'CSV-Zeile {reader.line_num}: ungültiges CSV-Format oder Feld zu groß') from None
-    return document,fingerprints
+    return document
 
 
 def unique_json_object(pairs):
@@ -637,6 +1075,40 @@ def unique_json_object(pairs):
     if len(result) != len(pairs):
         raise ValueError('JSON enthält doppelte Feldnamen')
     return result
+
+
+def strict_json(raw):
+    """Decode input unambiguously, including escaped text and numeric IDs."""
+    def check(value, depth=0):
+        if isinstance(value, (dict, list)):
+            # The deepest supported structure is a proposal source object
+            # inside proposals[] -> proposal -> sources[] -> source.
+            if depth >= 5:
+                raise ValueError('JSON ist zu tief verschachtelt')
+            if isinstance(value, dict):
+                for key in value:
+                    key.encode('utf-8')
+                value = value.values()
+            for item in value:
+                check(item, depth + 1)
+        elif isinstance(value, str):
+            # JSON escapes may decode to a lone surrogate even in valid UTF-8.
+            value.encode('utf-8')
+        elif type(value) is int:
+            browser_integer(value, -MAX_SAFE_INTEGER)
+        elif isinstance(value, float) and not math.isfinite(value):
+            raise ValueError('JSON enthält eine ungültige Zahl')
+
+    try:
+        value = json.loads(raw, object_pairs_hook=unique_json_object)
+        check(value)
+        return value
+    except json.JSONDecodeError as exc:
+        raise ValueError(f'Ungültiges JSON in Zeile {exc.lineno}, Spalte {exc.colno}') from None
+    except UnicodeError:
+        raise ValueError('JSON enthält ungültige Unicode-Zeichen') from None
+    except RecursionError:
+        raise ValueError('JSON ist zu tief verschachtelt') from None
 
 
 def read_intake_request(body, *, staging):
@@ -654,15 +1126,9 @@ def read_intake_request(body, *, staging):
         raise ValueError('Gültigen Vorschautoken angeben')
     if text.startswith('\ufeff'):
         text = text[1:]
-    fingerprints = None
-    if body['format'] == 'csv':
-        document,fingerprints = read_intake_csv(text)
-    else:
-        try:
-            document = json.loads(text,object_pairs_hook=unique_json_object)
-        except (json.JSONDecodeError,RecursionError):
-            raise ValueError('Ungültiges JSON für Recherchevorschläge') from None
-    return validate_proposal_document(document),fingerprints,hashlib.sha256(raw).hexdigest()
+    document = read_intake_csv(text) if body['format'] == 'csv' else strict_json(text)
+    input_hash = hashlib.sha256(body['format'].encode() + b'\0' + raw).hexdigest()
+    return validate_proposal_document(document), input_hash
 
 
 def proposal_target_issues(entry, current_version, pending_ids):
@@ -675,9 +1141,9 @@ def proposal_target_issues(entry, current_version, pending_ids):
     return issues
 
 
-def proposal_plan(db, entries, fingerprints=None):
-    jobs_by_id = {rid:(json.loads(raw),version)
-                  for rid,raw,version in db.execute('SELECT id,research,version FROM jobs ORDER BY id')}
+def proposal_plan(db, entries):
+    jobs_by_id = research_by_id(db)
+    duplicates = DuplicateIndex(jobs_by_id)
     latest = dict(db.execute('SELECT job_id,MAX(id) FROM proposals GROUP BY job_id'))
     pending = list(db.execute("SELECT job_id,base_version,patch FROM proposals WHERE state='pending' ORDER BY job_id"))
     pending_ids = {row[0] for row in pending}
@@ -693,8 +1159,8 @@ def proposal_plan(db, entries, fingerprints=None):
         previous,current_version = jobs_by_id.get(rid,(None,0))
         current = previous or {}
         issues = proposal_target_issues(entry,current_version,pending_ids)
-        if fingerprints is not None:
-            fingerprint = fingerprints[rid]
+        if 'base_fingerprint' in entry:
+            fingerprint = entry['base_fingerprint']
             if entry['base_version'] > 0 and not re.fullmatch(r'[a-f0-9]{64}',fingerprint):
                 issues.append(('missing_base_fingerprint','base_fingerprint aus einem aktuellen Rechercheexport für diese ID übernehmen.'))
             elif entry['base_version'] > 0 and fingerprint != research_fingerprint(rid,current_version,current):
@@ -709,13 +1175,23 @@ def proposal_plan(db, entries, fingerprints=None):
         candidate = {**current,**patch}
         candidates.append(candidate)
         snapshot.append([current_version,current,latest.get(rid,0)])
+        # A compared job can keep its identity but change its conditions while
+        # the preview is open. Bind that research version to the preview too.
+        matches = duplicates.matches(candidate,rid)
+        pending_reasons = {}
+        for other, research in pending_candidates:
+            if other != rid and (reasons := duplicate_reasons(candidate, research)):
+                pending_reasons.setdefault(other, set()).update(reasons)
         rows.append({
             'id':rid,'base_version':entry['base_version'],'current_version':current_version,'issues':issues,
-            'duplicate_ids':[other for other,(research,_) in jobs_by_id.items()
-                             if other != rid and duplicate_reasons(candidate,research)],
+            'version_only':entry['base_version'] > 0 and 'base_fingerprint' not in entry,
+            'duplicate_ids':[m['id'] for m in matches],
+            'duplicate_reasons':{m['id']:m['reasons'] for m in matches},
+            'duplicate_versions':{m['id']:m['research_version'] for m in matches},
             'batch_duplicate_ids':[],
-            'pending_duplicate_ids':sorted({other for other,research in pending_candidates
-                                            if other != rid and duplicate_reasons(candidate,research)}),
+            'batch_duplicate_reasons':{},
+            'pending_duplicate_ids':sorted(pending_reasons),
+            'pending_duplicate_reasons':{other:sorted(reasons) for other,reasons in pending_reasons.items()},
             'changes':{key:{'current':current.get(key,''),'incoming':value}
                        for key,value in patch.items() if current.get(key,'') != value},
             'staged_patch':patch,
@@ -724,9 +1200,11 @@ def proposal_plan(db, entries, fingerprints=None):
         })
     for index,candidate in enumerate(candidates):
         for other_index in range(index+1,len(candidates)):
-            if duplicate_reasons(candidate,candidates[other_index]):
-                rows[index]['batch_duplicate_ids'].append(rows[other_index]['id'])
-                rows[other_index]['batch_duplicate_ids'].append(rows[index]['id'])
+            if reasons := duplicate_reasons(candidate,candidates[other_index]):
+                for source, target in ((index, other_index), (other_index, index)):
+                    other = rows[target]['id']
+                    rows[source]['batch_duplicate_ids'].append(other)
+                    rows[source]['batch_duplicate_reasons'][other] = reasons
     return rows,snapshot,max(latest.values(),default=0)
 
 
@@ -736,41 +1214,79 @@ def check_proposal(db, document):
     keys = ('id','base_version','current_version','duplicate_ids','batch_duplicate_ids')
     results = [{**{key:row[key] for key in keys},'issues':[code for code,_ in row['issues']]} for row in rows]
     return {'kind':'proposal_preflight','read_only':True,'snapshot_only':True,'sources_verified':False,
-            'ready_to_stage':all(not row['issues'] for row in rows),'proposals':results}
+            'ready_to_stage':all(not row['issues'] for row in rows),'proposals':results,
+            'version_only_ids':[row['id'] for row in rows if row['version_only']]}
 
 
 def insert_proposals(db, entries):
+    # Keep the actual local day with every proposal, even after moving the
+    # database. +00:00 is reserved for historical Berlin-calendar records.
+    created_at = calendar_now().isoformat(timespec='seconds')
+    if created_at.endswith('+00:00'):
+        created_at = created_at[:-6] + 'Z'
     ids = []
     for p in entries:
         cur = db.execute('INSERT INTO proposals(job_id,base_version,patch,sources,rationale,created_at) VALUES (?,?,?,?,?,?)',
-                (p['id'],p['base_version'],dump(p['research']),dump(p['sources']),p['rationale'],now()))
-        ids.append(cur.lastrowid)
+                (p['id'],p['base_version'],dump(p['research']),dump(p['sources']),p['rationale'],created_at))
+        ids.append(browser_integer(cur.lastrowid))
     log(db,'proposals_staged',detail=dump({'ids':ids}))
     return {'proposal_ids':ids}
+
+
+def checked_proposal_rows(db, entries):
+    rows, _, _ = proposal_plan(db,entries)
+    for row in rows:
+        if row['issues']:
+            raise ValueError(row['issues'][0][1])
+    return rows
 
 
 def stage(db, document):
     clean = validate_proposal_document(document)
     with db:
         db.execute('BEGIN IMMEDIATE')
-        entries = []
-        for p in clean:
-            current = db.execute('SELECT research,version FROM jobs WHERE id=?',(p['id'],)).fetchone()
-            pending = db.execute("SELECT 1 FROM proposals WHERE job_id=? AND state='pending'",(p['id'],)).fetchone()
-            issues = proposal_target_issues(p,current['version'] if current else 0,{p['id']} if pending else ())
-            if issues:
-                raise ValueError(issues[0][1])
-            previous = json.loads(current['research']) if current else None
-            entries.append({**p,'research':proposal_effective_patch(p['research'],p['sources'],previous)})
-        return insert_proposals(db,entries)
+        return stage_planned(db,clean,checked_proposal_rows(db,clean))
 
 
-class IntakeConflict(ValueError):
+def stage_file(path, document):
+    """Reject known conflicts before creating, migrating or chmod'ing a file.
+
+    Check again under the write lock. The initial read can never authorize
+    a write against a different version of the data.
+    """
+    entries = validate_proposal_document(document)
+    existing = path.exists()
+    key = workspace_file_key(path) if existing else None
+    preview = validate_backup(path) if existing else sqlite3.connect(':memory:')
+    try:
+        preview.row_factory = sqlite3.Row
+        if not existing:
+            init(preview)
+        preview.execute('BEGIN')
+        checked_proposal_rows(preview,entries)
+    finally:
+        preview.close()
+    if existing and workspace_file_key(path) != key:
+        raise ValueError('Arbeitsdatei nicht mehr eindeutig. Server und Datei prüfen.')
+    db = connect(path,mode='existing' if existing else 'new')
+    try:
+        init(db)
+        return stage(db,document)
+    finally:
+        db.close()
+
+
+def stage_planned(db, entries, rows):
+    """Persist only the effective patch from the same locked preflight."""
+    return insert_proposals(db,[{**p,'research':row['staged_patch']} for p,row in zip(entries,rows,strict=True)])
+
+
+class IntakeConflict(WriteConflict):
     pass
 
 
-def intake_snapshot(db, entries, fingerprints, input_hash):
-    rows,snapshot,proposal_id_floor = proposal_plan(db,entries,fingerprints)
+def intake_snapshot(db, entries, input_hash):
+    rows,snapshot,proposal_id_floor = proposal_plan(db,entries)
     ready = all(not row['issues'] for row in rows)
     for row in rows:
         row['issues'] = [message for _,message in row['issues']]
@@ -783,7 +1299,7 @@ def intake_snapshot(db, entries, fingerprints, input_hash):
         else:
             target = ['memory',id(db)]
         # Compare the input and the meaningful preview in the write transaction.
-        payload = dump([target,input_hash,fingerprints is not None,snapshot,rows]).encode()
+        payload = dump([target,input_hash,snapshot,rows]).encode()
         token = hmac.new(INTAKE_PREVIEW_KEY,payload,'sha256').hexdigest()
     return {'ready_to_stage':ready,'preview_token':token,'proposal_id_floor':proposal_id_floor,
             'rows':rows,'read_only':True,'sources_verified':False}
@@ -799,16 +1315,17 @@ def intake_preview(db, body):
 
 
 def intake_stage(db, body):
-    entries,fingerprints,input_hash = read_intake_request(body,staging=True)
+    entries,input_hash = read_intake_request(body,staging=True)
     with db:
         db.execute('BEGIN IMMEDIATE')
-        preview = intake_snapshot(db,entries,fingerprints,input_hash)
+        preview = intake_snapshot(db,entries,input_hash)
         if not preview['ready_to_stage'] or not hmac.compare_digest(preview['preview_token'],body['preview_token']):
             raise IntakeConflict('Vorschau passt nicht mehr zu Datei oder Arbeitsbestand. Eingabe erneut prüfen; nichts vorgemerkt.')
-        return insert_proposals(db,[{**p,'research':row['staged_patch']} for p,row in zip(entries,preview['rows'])])
+        return stage_planned(db,entries,preview['rows'])
 
 def proposals(db):
     result=[]
+    duplicates = None
     for r in db.execute('SELECT * FROM proposals ORDER BY id DESC'):
         p={**dict(r),'patch':json.loads(r['patch']),'sources':json.loads(r['sources'])}
         p['review_block_reason'] = None
@@ -820,18 +1337,32 @@ def proposals(db):
             except ValueError as exc:
                 p['review_block_reason'] = str(exc)
             else:
-                p['duplicates'] = duplicate_matches(db,candidate,r['job_id'])
+                if duplicates is None:
+                    duplicates = DuplicateIndex(research_by_id(db))
+                p['duplicates'] = duplicates.matches(candidate, r['job_id'], offer_update=r['base_version'] == 0)
+                if r['base_version'] == 0 and p['duplicates']:
+                    # The original decision uses the recorded staging day. Converting
+                    # it creates a new proposal under the current workspace calendar.
+                    last_check = max(datetime.strptime(s['checked_at'], '%Y-%m-%d').date()
+                                     for s in p['sources'])
+                    if last_check > calendar_today():
+                        p['update_available_on'] = last_check.isoformat()
         result.append(p)
     return result
 
 
 def proposal_staging_day(created_at):
-    # Judge historical claims by the recorded staging day, even after restore.
+    # Older builds always wrote UTC seconds with +00:00 and validated against
+    # Berlin. New timestamps carry their own local date, with Z for offset zero.
     try:
         created = datetime.fromisoformat(created_at)
-        if created.tzinfo is None:
+        if created.tzinfo is None or created.year < 1000:
             raise ValueError
-        return created.astimezone(ZoneInfo('Europe/Berlin')).date()
+        if created_at.endswith('+00:00'):
+            created = created.astimezone(ZoneInfo('Europe/Berlin'))
+        return created.date()
+    except ZoneInfoNotFoundError:
+        raise ValueError('Für diese frühere Vormerkung fehlen Zeitzonendaten für Europe/Berlin. Bitte die Zeitzonendaten installieren und neu laden.') from None
     except (ValueError,TypeError,OverflowError):
         raise ValueError('Ungültiger Zeitpunkt der Vormerkung') from None
 
@@ -842,8 +1373,8 @@ def reviewable_proposal_candidate(proposal, current):
     previous = json.loads(current['research']) if current else None
     raw_patch = proposal['patch']
     sources = proposal['sources']
+    staged_day = proposal_staging_day(proposal['created_at'])
     try:
-        staged_day = proposal_staging_day(proposal['created_at'])
         validate_proposal_document({'schema_version':1,'proposals':[{
             'id':proposal['job_id'],'base_version':proposal['base_version'],'research':raw_patch,
             'sources':sources,'rationale':proposal['rationale'],
@@ -859,7 +1390,53 @@ def reviewable_proposal_candidate(proposal, current):
     return candidate
 
 
-def resolve(db, pid, accept, confirmed_duplicates=None):
+def propose_as_update(db, body):
+    """Replace a pending new listing with an explicitly scoped pending update.
+
+    Only the original stored wording is selectable. No job is created, changed
+    or merged. Accepting the replacement still requires normal resolution.
+    """
+    if not isinstance(body, dict) or set(body) != {'id', 'new_id', 'target_id', 'version', 'fields'}:
+        raise ValueError('Vorschlag, neue ID, bestehende ID, Rechercheversion und Feldauswahl benötigt')
+    pid, version, fields = body['id'], body['version'], body['fields']
+    if type(pid) is not int or type(version) is not int or not (0 < pid < 2**63 and 0 < version < 2**63):
+        raise ValueError('Ungültige Vorschlagsnummer oder Rechercheversion')
+    if (not isinstance(fields, list) or not fields or not all(isinstance(key, str) for key in fields)
+            or len(fields) != len(set(fields))):
+        raise ValueError('Mindestens ein Feld auswählen. Jedes Feld nur einmal angeben.')
+    new_id, target = valid_id(body['new_id']), valid_id(body['target_id'])
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        source = db.execute("SELECT * FROM proposals WHERE id=? AND job_id=? AND base_version=0 AND state='pending'",
+                            (pid, new_id)).fetchone()
+        if not source or db.execute('SELECT 1 FROM jobs WHERE id=?', (new_id,)).fetchone():
+            raise IntakeConflict('Die Neuanlage ist nicht mehr offen oder ihre ID ist bereits vergeben.')
+        source = {**dict(source), 'patch': json.loads(source['patch']), 'sources': json.loads(source['sources'])}
+        incoming = reviewable_proposal_candidate(source, None)
+        current = db.execute('SELECT research,version FROM jobs WHERE id=?', (target,)).fetchone()
+        if not current or current['version'] != version:
+            raise IntakeConflict('Die bestehende Stelle hat sich geändert. Bitte neu vergleichen.')
+        previous = json.loads(current['research'])
+        if not duplicate_reasons(incoming, previous):
+            raise ValueError('Die bestehende Stelle gehört nicht zu den möglichen Dubletten.')
+        if db.execute("SELECT 1 FROM proposals WHERE state='pending' AND job_id=?", (target,)).fetchone():
+            raise IntakeConflict('Für diese Stelle liegt bereits ein offener Vorschlag vor. Prüfe ihn zuerst.')
+        options = update_options(incoming, previous)
+        if set(fields) - options.keys():
+            raise ValueError('Nur angezeigte neue Rechercheangaben dürfen ausgewählt werden.')
+        patch = {key: incoming[key] for group in fields for key in options[group]}
+        entry = {'id': target, 'base_version': version, 'research': patch,
+                 'sources': source['sources'], 'rationale': source['rationale']}
+        validate_proposal_document({'schema_version': 1, 'proposals': [entry]})
+        entry['research'] = proposal_effective_patch(patch, entry['sources'], previous)
+        update, = insert_proposals(db, [entry])['proposal_ids']
+        db.execute("UPDATE proposals SET state='rejected',resolved_at=? WHERE id=?", (now(), pid))
+        log(db, 'proposal_as_update', target, dump({'original': pid, 'update': update}))
+    return {'original_id': pid, 'proposal_id': update, 'job_id': target,
+            'base_version': version, 'state': 'pending'}
+
+
+def resolve(db, pid, accept, confirmed_duplicates=None, *, confirmed_versions=None, with_receipt=False):
     if type(pid) is not int or type(accept) is not bool:
         raise ValueError('Ungültige Entscheidung')
     with db:
@@ -867,14 +1444,23 @@ def resolve(db, pid, accept, confirmed_duplicates=None):
         p = db.execute("SELECT * FROM proposals WHERE id=? AND state='pending'",(pid,)).fetchone()
         if not p:
             raise ValueError('Vorschlag ist nicht mehr offen')
+        detail = {'proposal_id': pid, 'duplicate_ids_explicitly_confirmed': []}
         if accept:
             current = db.execute('SELECT * FROM jobs WHERE id=?',(p['job_id'],)).fetchone()
+            patch = json.loads(p['patch'])
             candidate = reviewable_proposal_candidate(
-                {**dict(p),'patch':json.loads(p['patch']),'sources':json.loads(p['sources'])},
+                {**dict(p),'patch':patch,'sources':json.loads(p['sources'])},
                 current,
             )
-            duplicate_ids=check_duplicates(duplicate_matches(db,candidate,p['job_id']),confirmed_duplicates)
+            detail['duplicate_ids_explicitly_confirmed'] = check_duplicates(
+                duplicate_matches(db, candidate, p['job_id']), confirmed_duplicates, confirmed_versions)
             if current:
+                # The stored patch already preserves previous evidence in its text.
+                browser_integer(current['version'] + 1)
+                prior = json.loads(current['research'])
+                detail['base_version'] = current['version']
+                detail['before'] = {key: prior.get(key, '') for key, value in patch.items()
+                                    if key != 'evidence' and prior.get(key, '') != value}
                 db.execute('UPDATE jobs SET research=?,version=version+1,updated_at=? WHERE id=?',(dump(candidate),now(),p['job_id']))
             else:
                 merged = {k:candidate.get(k,'') for k in RESEARCH}
@@ -882,8 +1468,13 @@ def resolve(db, pid, accept, confirmed_duplicates=None):
                 db.execute('INSERT INTO personal(job_id,payload,updated_at) VALUES (?,?,?)',(p['job_id'],dump({k:'' for k in PERSONAL}),now()))
         state = 'accepted' if accept else 'rejected'
         db.execute('UPDATE proposals SET state=?,resolved_at=? WHERE id=?',(state,now(),pid))
-        log(db,'proposal_'+state,p['job_id'],dump({'proposal_id':pid,'duplicate_ids_explicitly_confirmed':duplicate_ids if accept else []}))
-    return {'state':state}
+        log(db,'proposal_'+state,p['job_id'],dump(detail))
+    result = {'state': state}
+    if with_receipt:
+        result.update(proposal_id=pid, job_id=p['job_id'], base_version=p['base_version'])
+        if accept:
+            result['research_version'] = p['base_version'] + 1
+    return result
 
 def snippet_fields(title, body):
     if not isinstance(title,str) or not title.strip() or len(title)>120 or '\x00' in title:
@@ -900,19 +1491,26 @@ def save_snippet(db, document):
         raise ValueError('Baustein benötigt id, title, body, version')
     title,body=snippet_fields(document['title'],document['body'])
     rid=document['id'];version=document['version']
-    if type(version) is not int or version<0 or (rid is None and version!=0):
+    if type(version) is not int or not 0 <= version < 2**63 or (rid is None and version!=0):
         raise ValueError('Ungültige Bausteinversion')
     if rid is not None: valid_id(rid)
     with db:
         db.execute('BEGIN IMMEDIATE')
-        if rid is None:
-            rid='TEXT-'+secrets.token_hex(8).upper();version=1
+        if version==0:
+            # A client may reserve a random ID before its first POST. A missing
+            # reply can then be checked by ID without matching private text.
+            if rid is None: rid='TEXT-'+secrets.token_hex(8).upper()
+            if not re.fullmatch(r'TEXT-[A-F0-9]{16}',rid):
+                raise ValueError('Ungültige ID für neuen Textbaustein')
+            if db.execute('SELECT 1 FROM snippets WHERE id=?',(rid,)).fetchone():
+                raise WriteConflict('Die Baustein-ID ist bereits belegt. Bitte den gespeicherten Stand prüfen.')
+            version=1
             db.execute('INSERT INTO snippets(id,title,body,updated_at) VALUES (?,?,?,?)',(rid,title,body,now()))
         else:
             cursor=db.execute('UPDATE snippets SET title=?,body=?,version=version+1,updated_at=? WHERE id=? AND version=?',(title,body,now(),rid,version))
             if cursor.rowcount != 1:
-                raise ValueError('Baustein zwischenzeitlich geändert. Eigene Eingabe sichern und neu laden; nichts überschrieben.')
-            version+=1
+                raise WriteConflict('Baustein zwischenzeitlich geändert. Bitte den gespeicherten Stand prüfen.')
+            version = browser_integer(version + 1)
         log(db,'snippet_saved',detail=dump({'snippet_id':rid,'version':version}))
     return {'id':rid,'title':title,'body':body,'version':version}
 
@@ -962,26 +1560,26 @@ def validate_backup_payloads(source):
         try:
             if not isinstance(raw,str):
                 raise ValueError()
-            return json.loads(raw)
+            return strict_json(raw)
         except (ValueError,TypeError,RecursionError):
             raise ValueError('Sicherung: unlesbare JSON-Nutzdaten in '+label)
-    def version(value, minimum=1):
-        if type(value) is not int or value<minimum:
-            raise ValueError('Sicherung: ungültige Versionsnummer')
     try:
+        # Audit text can be historical free text. Only its sequence is used
+        # for new save receipts and must stay exact in the browser.
+        latest = source.execute('SELECT MAX(id) FROM audit').fetchone()[0]
+        if latest is not None:
+            browser_integer(latest)
         for rid,raw,v in source.execute('SELECT id,research,version FROM jobs'):
-            valid_id(rid);version(v)
-            research=strings(payload(raw,'jobs.research'),RESEARCH)
-            if not set(CSV_RESEARCH)<=set(research) or not research['employer'].strip() or not research['title'].strip():
-                raise ValueError('Sicherung: unvollständige Recherchefelder')
+            valid_id(rid);browser_integer(v)
+            validate_research_record(payload(raw,'jobs.research'))
         for rid,raw,v in source.execute('SELECT job_id,payload,version FROM personal'):
-            valid_id(rid);version(v)
+            valid_id(rid);browser_integer(v)
             validate_personal_record(payload(raw, 'personal.payload'))
-        for rid,v,raw_patch,raw_sources,rationale,state,created,resolved in source.execute('SELECT job_id,base_version,patch,sources,rationale,state,created_at,resolved_at FROM proposals'):
-            valid_id(rid);version(v,0)
+        for pid,rid,v,raw_patch,raw_sources,rationale,state,created,resolved in source.execute('SELECT id,job_id,base_version,patch,sources,rationale,state,created_at,resolved_at FROM proposals'):
+            browser_integer(pid);valid_id(rid);browser_integer(v,0)
             if not isinstance(created,str) or (resolved is not None and not isinstance(resolved,str)):
                 raise ValueError('Sicherung: ungültige Vorschlagsmetadaten')
-            patch=proposal_patch(payload(raw_patch,'proposals.patch'),v)
+            patch=proposal_patch(payload(raw_patch,'proposals.patch'),v,historical=True)
             sources=payload(raw_sources,'proposals.sources')
             if not patch or state not in ('pending','accepted','rejected') or not isinstance(rationale,str) or not 1<=len(rationale)<=10000:
                 raise ValueError('Sicherung: ungültiger Vorschlag')
@@ -994,15 +1592,16 @@ def validate_backup_payloads(source):
                 if not isinstance(checked,str):
                     raise ValueError('Sicherung: ungültiges Quellen-Prüfdatum')
                 datetime.strptime(checked,'%Y-%m-%d')  # Match import parsing; do not reinterpret historical checks against today.
-            validate_deadline_patch(patch, sources)
+            validate_deadline_patch(patch, sources, historical=True)
         if source.execute('PRAGMA user_version').fetchone()[0] == 2:
             for rid,title,body,v,updated in source.execute('SELECT * FROM snippets'):
-                valid_id(rid);snippet_fields(title,body);version(v)
+                valid_id(rid);snippet_fields(title,body);browser_integer(v)
                 if not isinstance(updated,str):raise ValueError('Ungültige Bausteinmetadaten')
-        for imported,name,sha,count,added,updated in source.execute('SELECT imported_at,source_name,sha256,row_count,added,updated FROM imports'):
+        for iid,imported,name,sha,count,added,updated in source.execute('SELECT id,imported_at,source_name,sha256,row_count,added,updated FROM imports'):
+            browser_integer(iid)
             if any(not isinstance(value,str) for value in (imported,name,sha)):
                 raise ValueError('Sicherung: ungültige Importmetadaten')
-            for value in (count,added,updated):version(value,0)
+            for value in (count,added,updated):browser_integer(value,0)
     except (ValueError,TypeError,RecursionError) as exc:
         # No payload or personal text in the error response.
         raise ValueError('Sicherung enthält unlesbare, unvollständige oder unzulässige Nutzdaten. Keine Kopie erstellt; Originaldatei unverändert.') from exc
@@ -1050,6 +1649,15 @@ def restore(source_path, destination):
     finally:
         source.close()
 
+
+def calendar_start_command(command, *settings):
+    """Keep the current calendar when activating an inactive copy elsewhere."""
+    zone = calendar_timezone()
+    if zone != DEFAULT_TIMEZONE:
+        settings = (*settings, 'JOBCOCKPIT_TIMEZONE=' + zone)
+    return shlex.join(['env', *settings, *command] if settings else command)
+
+
 def restore_uploaded_copy(db, document):
     """Validate an uploaded local backup and create a new, inactive sibling copy."""
     if not isinstance(document,dict) or set(document) != {'sqlite_base64'} or not isinstance(document['sqlite_base64'],str):
@@ -1084,16 +1692,57 @@ def restore_uploaded_copy(db, document):
     finally:
         if source_path is not None:
             source_path.unlink(missing_ok=True)
-    return {'path':str(target),'filename':target.name,'counts':counts,'active_unchanged':True,
-            'start_command':shlex.join(['python3',str(ROOT/'cockpit.py'),'--db',str(target),'serve'])}
+    return {'path':str(target),'filename':target.name,'counts':counts,'active_unchanged':True}
+
+
+def restore_handoff(copy, port, container):
+    """Describe the explicit switch in the environment that created this copy."""
+    database = [str(ROOT/'cockpit.py'), '--db', copy['path']]
+    if container:
+        inspect = ['docker', 'compose', 'exec', 'app', 'python3', *database, 'inspect-db']
+        start = calendar_start_command(
+            ['docker', 'compose', 'up', '-d', 'app'],
+            'JOBCOCKPIT_DB=' + copy['filename'], 'JOBCOCKPIT_DB_MODE=existing', f'JOBCOCKPIT_PORT={port}')
+    else:
+        # A shell's python3 can be different from the interpreter that opened
+        # the original, in particular when the user has a virtual environment.
+        native = [sys.executable or 'python3', '-B', *database]
+        inspect = [*native, 'inspect-db']
+        start = calendar_start_command([*native, 'serve', '--mode', 'existing', '--port', str(port)])
+    return {**copy, 'start_mode': 'container' if container else 'native',
+            'start_command': start, 'inspect_command': shlex.join(inspect),
+            'start_url': f'http://127.0.0.1:{port}/'}
+
+def workspace_file_key(path):
+    """Local bookmark scope. Replacing a file should retire its old links."""
+    stat = path.stat()
+    identity = [str(path), stat.st_dev, stat.st_ino, getattr(stat, 'st_birthtime', None)]
+    return hashlib.sha256(dump(identity).encode()).hexdigest()[:32]
+
+
+def describe_workspace(db):
+    path = Path(db.execute('PRAGMA database_list').fetchone()[2]).resolve()
+    return {'name': path.name, 'path': str(path), 'file_key': workspace_file_key(path)}
+
+
+class HTTPServer(BaseHTTPServer):
+    # Let two tabs queue their page assets while a request owns the SQLite connection.
+    # Keep processing serial, including the version checks and writes.
+    request_queue_size = max(BaseHTTPServer.request_queue_size, 2 * len(STATIC_FILES))
+
 
 class Handler(BaseHTTPRequestHandler):
     # Browser preconnections must not hold this single-writer server indefinitely.
     timeout = 5
 
+    def log_request(self, code='-', size='-'):
+        # The request line may contain personal data even outside the query.
+        method = getattr(self, 'command', None)
+        print(method if method in ('GET', 'POST') else '-', int(code) if isinstance(code, int) else '-', file=sys.stderr)
+
     def log_message(self, fmt, *args):
-        # Log routes/status only, never payloads or token.
-        print('%s %s' % (getattr(self,'command','-'),getattr(self,'path','-').split('?')[0]), file=sys.stderr)
+        # The default error/timeout diagnostics may also include raw input.
+        print('HTTP-Anfrage unterbrochen.', file=sys.stderr)
 
     def send(self, status, payload, content_type='application/json; charset=utf-8', attachment=None):
         body = dump(payload).encode() if content_type.startswith('application/json') else payload
@@ -1103,16 +1752,53 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Cache-Control','no-store')
         self.send_header('X-Content-Type-Options','nosniff')
         self.send_header('Referrer-Policy','no-referrer')
+        self.send_header('Cross-Origin-Resource-Policy', 'same-origin')
         self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
         if attachment:
             self.send_header('Content-Disposition',f'attachment; filename="{attachment}"')
+            if self.valid_session():
+                self.send_header('X-Cockpit-Download', 'session-checked')
         self.end_headers()
         self.wfile.write(body)
 
     def host_ok(self):
-        return self.headers.get('Host') == self.server.expected_host
+        return self.headers.get_all('Host') == [self.server.expected_host]
+
+    def local_request(self, *, write=False):
+        # A browser on another local port is also a different origin.
+        # Some clients omit fetch metadata. Writes always need an Origin.
+        site = self.headers.get_all('Sec-Fetch-Site')
+        origin = self.headers.get_all('Origin')
+        return (site in (None, ['same-origin']) and
+                (origin == ['http://' + self.server.expected_host] or (not write and origin is None)))
+
+    def valid_session(self):
+        tokens = self.headers.get_all('X-Cockpit-Token', [])
+        return (len(tokens) == 1 and tokens[0].isascii() and
+                secrets.compare_digest(tokens[0], self.server.token))
+
+    def workspace_available(self):
+        # A renamed/replaced SQLite file may leave the original connection
+        # usable while the displayed path points to a different database.
+        original = getattr(self.server, 'active_database', None)
+        if original is None:
+            return True
+        try:
+            if workspace_file_key(Path(original['path'])) == original['file_key']:
+                return True
+        except OSError:
+            pass
+        self.send(409, {'file_changed': True, 'error': 'Arbeitsdatei nicht mehr eindeutig. Server und Datei prüfen.'})
+        return False
 
     def do_GET(self):
+        try:
+            return self.read_request()
+        except (ValueError, sqlite3.Error):
+            # Never serve partial state or a truncated CSV as a successful read.
+            return self.send(503, {'error': 'Arbeitsbestand unvollständig oder nicht lesbar. Bitte Arbeitsdatei prüfen.'})
+
+    def read_request(self):
         if not self.host_ok():
             # Docker Desktop opens the localhost landing URL. Check the original
             # target because BaseHTTPRequestHandler normalizes leading slashes.
@@ -1127,26 +1813,27 @@ class Handler(BaseHTTPRequestHandler):
                 return
             return self.send(403,{'error':'Nur der lokale Host ist erlaubt'})
         route = urlsplit(self.path).path
+        if route.startswith('/api/'):
+            if not self.local_request():
+                return self.send(403, {'error': 'Nur über die lokale Oberfläche abrufen.'})
+            if not self.workspace_available():
+                return
+        if route in ('/api/backup', '/api/export.csv', '/api/research-context'):
+            # A stale tab can refer to a different file on the same port.
+            if not self.valid_session():
+                return self.send(403, {'error': 'Sitzung abgelaufen. Arbeitsdatei erneut prüfen.'})
         if route == '/api/calendar':
-            return self.send(200,{'calendar_today':today_berlin().isoformat(),'calendar_timezone':'Europe/Berlin'})
+            return self.send(200, calendar_state())
         if route == '/api/state':
-            db = self.server.db
-            # A separate CLI writer can commit between the jobs and proposal queries.
-            with db:
-                db.execute('BEGIN')
-                snapshot = {
-                    'jobs': jobs(db), 'proposals': proposals(db), 'snippets': snippets(db),
-                    'imports': [dict(r) for r in db.execute('SELECT * FROM imports ORDER BY id DESC LIMIT 10')],
-                }
-            for job in snapshot['jobs']:
-                job['catalog'] = catalog_metadata(job['research'])
-            active_path = Path(db.execute('PRAGMA database_list').fetchone()[2]).resolve()
-            snapshot.update(csrf=self.server.token, calendar_today=today_berlin().isoformat(),
-                            calendar_timezone='Europe/Berlin',
-                            active_database={'name': active_path.name, 'path': str(active_path)})
+            snapshot = workspace_snapshot(self.server.db)
+            active = getattr(self.server, 'active_database', None) or describe_workspace(self.server.db)
+            snapshot.update(calendar_state(), csrf=self.server.token, active_database=active)
+            if getattr(self.server, 'temporary_demo', False):
+                snapshot['temporary_demo'] = True
+            add_catalog_context(snapshot, active)
             if self.server.application_build:
                 snapshot['application_build'] = self.server.application_build
-            return self.send(200,snapshot)
+            return self.send(200, snapshot)
         if route in EXAMPLE_FILES:
             filename, mime = EXAMPLE_FILES[route]
             try:
@@ -1177,43 +1864,48 @@ class Handler(BaseHTTPRequestHandler):
         return self.send(404,{'error':'Nicht gefunden'})
 
     def do_POST(self):
-        if not self.host_ok() or self.headers.get('Origin') != 'http://'+self.server.expected_host or not secrets.compare_digest(self.headers.get('X-Cockpit-Token',''), self.server.token):
+        if not self.host_ok() or not self.local_request(write=True) or not self.valid_session():
             return self.send(403,{'error':'Nur lokale Oberfläche mit gültigem Sitzungstoken erlaubt'})
-        if self.headers.get('Content-Type') != 'application/json':
+        if self.headers.get_all('Content-Type') != ['application/json']:
             return self.send(415,{'error':'JSON erforderlich'})
         try:
-            length = int(self.headers.get('Content-Length','0'))
+            lengths = self.headers.get_all('Content-Length', [])
+            if ('Transfer-Encoding' in self.headers or len(lengths) != 1
+                    or not re.fullmatch(r'[0-9]{1,8}', lengths[0])):
+                raise ValueError('Eindeutige Größe erforderlich')
+            length = int(lengths[0])
             if not 0 < length <= MAX_BYTES:
                 raise ValueError('Ungültige Größe, maximal 20 MB')
-            body = json.loads(self.rfile.read(length))
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                raise ValueError('Unvollständige Anfrage')
+            body = strict_json(raw)
+            if not self.workspace_available():
+                return
             route = urlsplit(self.path).path
             if route == '/api/snippets':
                 result = save_snippet(self.server.db,body)
             elif route == '/api/restore-copy':
-                result = restore_uploaded_copy(self.server.db,body)
-                # The restored copy stays inactive; handoff must retain this server's port.
-                port = self.server.server_address[1]
-                inspect_command = ['python3', str(ROOT/'cockpit.py'), '--db', result['path'], 'inspect-db']
-                if self.server.container_listener:
-                    result['start_mode'] = 'container'
-                    inspect_command = ['docker', 'compose', 'exec', 'app', *inspect_command]
-                    command = ['env', 'JOBCOCKPIT_DB=' + result['filename'], f'JOBCOCKPIT_PORT={port}',
-                               'docker', 'compose', 'up', '-d', 'app']
-                else:
-                    result['start_mode'] = 'native'
-                    command = ['python3', str(ROOT/'cockpit.py'), '--db', result['path'],
-                               'serve', '--port', str(port)]
-                result['start_command'] = shlex.join(command)
-                result['inspect_command'] = shlex.join(inspect_command)
-                result['start_url'] = f'http://127.0.0.1:{port}/'
+                if getattr(self.server, 'temporary_demo', False):
+                    raise ValueError('Die temporäre Demo kann keine Sicherung wiederherstellen.')
+                copy = restore_uploaded_copy(self.server.db,body)
+                result = restore_handoff(copy, self.server.server_address[1], self.server.container_listener)
             elif route == '/api/manual':
                 result = create_manual(self.server.db,body['fields'],body.get('confirmed_duplicates'),
-                                       language=body.get('language','de'))
+                                       body.get('confirmed_versions'), local_id=body.get('local_id'),
+                                       language=body.get('language', 'de'))
             elif route == '/api/correct-research':
-                result = correct_research(self.server.db,body['id'],body['version'],body['patch'],body['reason'],body.get('confirmed_duplicates'),body.get('review'))
+                result = correct_research(self.server.db,body['id'],body['version'],body['patch'],body['reason'],
+                                          body.get('confirmed_duplicates'),body.get('review'),
+                                          confirmed_versions=body.get('confirmed_versions'),edit_id=body.get('edit_id'),
+                                          language=body.get('language', 'de'))
             elif route == '/api/personal':
-                if not isinstance(body, dict) or set(body) - {'id', 'version', 'personal', 'cover_letter_draft', 'favorite'}:
+                if not isinstance(body, dict) or set(body) - {'id', 'version', 'personal', 'cover_letter_draft', 'favorite', 'plan_day'}:
                     raise ValueError('Unbekannte persönliche Eingabe')
+                # Relative actions such as “tomorrow” and a dated completion
+                # note must still mean the day the person saw in the dialog.
+                if 'plan_day' in body and body['plan_day'] != calendar_today().isoformat():
+                    raise ValueError('Der Kalendertag hat gewechselt. Bitte „Heute“ aktualisieren und den Plan erneut prüfen.')
                 result = save_personal(self.server.db,body['id'],body['personal'],body['version'],body.get('cover_letter_draft'),body.get('favorite'))
             elif route == '/api/selection':
                 result = save_selection(self.server.db, body)
@@ -1223,14 +1915,19 @@ class Handler(BaseHTTPRequestHandler):
                 result = intake_stage(self.server.db,body)
             elif route == '/api/proposals':
                 result = stage(self.server.db,body)
+            elif route == '/api/proposal-as-update':
+                result = propose_as_update(self.server.db, body)
             elif route == '/api/resolve':
-                result = resolve(self.server.db,body['id'],body['accept'],body.get('confirmed_duplicates'))
+                result = resolve(self.server.db,body['id'],body['accept'],body.get('confirmed_duplicates'),
+                                 confirmed_versions=body.get('confirmed_versions'), with_receipt=True)
             else:
                 return self.send(404,{'error':'Nicht gefunden'})
             return self.send(200,result)
         except DuplicateWarning as exc:
             return self.send(409,{'error':str(exc),'duplicates':exc.matches})
-        except (IntakeConflict, PersonalConflict) as exc:
+        except FutureCheckDate as exc:
+            return self.send(400,{'error':str(exc), **exc.calendar})
+        except WriteConflict as exc:
             return self.send(409,{'error':str(exc)})
         except sqlite3.Error:
             return self.send(400,{'error':'Datenbankvorgang fehlgeschlagen. Keine internen Daten angezeigt.'})
@@ -1238,10 +1935,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(400,{'error':str(exc)})
 
 
-def serve_local(path, port, *, container_listener=False):
+def serve_local(path, port, *, container_listener=False, mode='auto'):
     # A failed port check/bind must not create or migrate a working database.
     if not 1024 <= port <= 65535:
         raise ValueError('Port muss 1024–65535 sein')
+    calendar_today()  # A broken calendar must not initialize or migrate a workspace.
     # Bridge containers need this explicit opt-in; browser authority stays loopback.
     listen_host = '0.0.0.0' if container_listener else '127.0.0.1'
     server = HTTPServer((listen_host,port),Handler)
@@ -1252,13 +1950,14 @@ def serve_local(path, port, *, container_listener=False):
         except OSError:
             # A missing optional asset must not prevent access to the working database.
             server.application_build = None
-        db = connect(path)
+        db = connect(path, mode=mode)
         init(db)
         server.db=db; server.token=secrets.token_urlsafe(32)
+        server.active_database = describe_workspace(db)
         server.container_listener = container_listener
         server.expected_host=f'127.0.0.1:{port}'
-        mode = 'Container; Host-Port nur an 127.0.0.1 veröffentlichen' if container_listener else 'nur lokal'
-        print(f'Jobcockpit {mode}: http://{server.expected_host}',flush=True)
+        listener = 'Container; Host-Port nur an 127.0.0.1 veröffentlichen' if container_listener else 'nur lokal'
+        print(f'Jobcockpit {listener}: http://{server.expected_host}',flush=True)
         try: server.serve_forever()
         except KeyboardInterrupt: pass
     finally:
@@ -1266,128 +1965,142 @@ def serve_local(path, port, *, container_listener=False):
             if db is not None: db.close()
         finally: server.server_close()
 
+def command_parser():
+    parser = argparse.ArgumentParser(description=__doc__, epilog=(
+        'JOBCOCKPIT_TIMEZONE legt den Kalendertag für die Oberfläche und die Quellenprüfung fest. '
+        'Standard ist Europe/Berlin. UTC funktioniert auch ohne installierte Zeitzonendaten.'))
+    parser.add_argument('--db', type=Path, required=True,
+                        help='Datenbank bewusst wählen (bei restore das neue Ziel)')
+    commands = parser.add_subparsers(dest='command', title='Befehle', metavar='BEFEHL', required=True)
+
+    serve = commands.add_parser('serve', help='Lokale Oberfläche öffnen')
+    serve.add_argument('--port', type=int, default=8765, help='Lokaler Port (Standard 8765)')
+    serve.add_argument('--mode', choices=('new', 'existing', 'auto'), default='auto',
+                       help='new reserviert einen neuen Namen, existing verlangt eine Arbeitsdatei, auto erlaubt beides')
+    serve.add_argument('--container-listener', action='store_true',
+                       help='Nur im Bridge-Container auf 0.0.0.0 lauschen. Host-Port an 127.0.0.1 binden.')
+    commands.add_parser('inspect-db', help='Schema und Anzahl der Einträge ohne Änderung prüfen')
+    commands.add_parser('backup', help='SQLite-Sicherung als neue Datei anlegen').add_argument('destination', type=Path)
+    commands.add_parser('restore', help='Sicherung als neue, inaktive Kopie wiederherstellen').add_argument('source', type=Path)
+
+    research = commands.add_parser('export-research', help='Recherche für Vorschläge exportieren')
+    research.add_argument('destination', type=Path)
+    research.add_argument('--id', action='append', dest='selected_ids',
+                          help='Nur diese exakte Stellen-ID exportieren. Wiederholbar, ohne Option alle Stellen.')
+    check = commands.add_parser('check-proposal', help='JSON-Vorschläge ohne Änderung prüfen')
+    check.add_argument('json', type=Path)
+    stage = commands.add_parser('stage', help='JSON-Vorschläge zur Entscheidung vormerken')
+    stage.add_argument('json', type=Path)
+
+    commands.add_parser('export-json', help='Stellen mit persönlichen Daten auf stdout ausgeben')
+    export = commands.add_parser('export-csv', help='Bestand mit persönlichen Daten als CSV exportieren')
+    export.add_argument('destination', type=Path)
+    inventory = commands.add_parser('import-csv', help='Bestand mit 26 Spalten importieren')
+    inventory.add_argument('csv', type=Path)
+    decision = inventory.add_mutually_exclusive_group()
+    decision.add_argument('--preview', action='store_true', help='Konflikte ohne Dateianlage oder Migration prüfen')
+    decision.add_argument('--accept-preview', metavar='TOKEN', help='Genau die geprüfte Vorschau übernehmen')
+    decision.add_argument('--keep-existing', action='store_true', help='Nur neue IDs importieren')
+
+    preview = commands.add_parser('preview-viewer-favorites', help='Frühere Markierungen mit dem Bestand vergleichen')
+    preview.add_argument('json', type=Path)
+    copy = commands.add_parser('copy-viewer-favorites', help='Markierungen in eine neue Arbeitskopie übernehmen')
+    copy.add_argument('json', type=Path)
+    copy.add_argument('destination', type=Path)
+    return parser
+
+
+def read_cli_input(path):
+    """Bound immutable input before opening a database for a check, stage or import."""
+    with path.open('rb') as source:
+        raw = source.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        raise ValueError('Datei zu groß, maximal 20 MB')
+    return raw
+
+
+def import_csv_file(args):
+    """Preview and reject conflicts before a writable connection can create or chmod a file."""
+    data = read_cli_input(args.csv)
+    rows = parse_csv(data)
+    if args.db.exists():
+        with closing(validate_backup(args.db)) as reader:
+            reader.execute('BEGIN')
+            preview = csv_import_preview(reader, data, rows, target_path=args.db)
+    else:
+        preview = csv_import_preview(None, data, rows, target_path=args.db)
+
+    if preview['ignored_personal_rows']:
+        print('Vorschau · Abweichende persönliche Angaben werden für bestehende Stellen ignoriert. '
+              f'Betroffene Zeilen: {preview["ignored_personal_rows"]}.', file=sys.stderr)
+    if args.preview:
+        return preview
+    counts = csv_import_counts(preview, accept_preview=args.accept_preview, keep_existing=args.keep_existing)
+    if not (counts['added'] or counts['updated']):
+        return counts
+    with closing(connect(args.db)) as db:
+        return import_csv(db, data, args.csv.name, accept_preview=args.accept_preview,
+                          keep_existing=args.keep_existing)
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--db',type=Path,required=True,help='Datenbank bewusst wählen (bei restore: neues Ziel); kein stiller Standardbestand')
-    sub = parser.add_subparsers(dest='command',required=True)
-    imp = sub.add_parser('import-csv'); imp.add_argument('csv',type=Path)
-    decision = imp.add_mutually_exclusive_group()
-    decision.add_argument('--preview',action='store_true',help='Nur lesende vollständige Konfliktvorschau; keine Datei/Migration')
-    decision.add_argument('--accept-preview',metavar='TOKEN',help='Genau die geprüfte Vorschau übernehmen; veralteter Token bricht ab')
-    decision.add_argument('--keep-existing',action='store_true',help='Konfliktzeilen vollständig behalten; nur neue IDs importieren')
-    pr = sub.add_parser('stage'); pr.add_argument('json',type=Path)
-    cp = sub.add_parser('check-proposal'); cp.add_argument('json',type=Path)
-    fv=sub.add_parser('preview-viewer-favorites');fv.add_argument('json',type=Path)
-    fc=sub.add_parser('copy-viewer-favorites');fc.add_argument('json',type=Path);fc.add_argument('destination',type=Path)
-    sub.add_parser('export-json')
-    sub.add_parser('inspect-db',help='Vorhandene Datenbank nur lesend prüfen, ohne Inhalte auszugeben')
-    er = sub.add_parser('export-research'); er.add_argument('destination',type=Path); er.add_argument('--id',action='append',dest='selected_ids',help='Nur diese exakte Stellen-ID exportieren; wiederholbar, ohne Option alle Stellen')
-    ex = sub.add_parser('export-csv'); ex.add_argument('destination',type=Path)
-    ba = sub.add_parser('backup'); ba.add_argument('destination',type=Path)
-    rs = sub.add_parser('restore'); rs.add_argument('source',type=Path)
-    serve = sub.add_parser('serve'); serve.add_argument('--port',type=int,default=8765)
-    serve.add_argument('--container-listener',action='store_true',
-        help='Nur im Bridge-Container: auf 0.0.0.0 lauschen; Host-Port muss an 127.0.0.1 gebunden sein')
+    parser = command_parser()
     args = parser.parse_args()
     os.umask(0o077)
-    if args.command == 'inspect-db':
-        print(dump(inspect_database(args.db))); return
-    if args.command == 'check-proposal':
-        with args.json.open('rb') as source:raw=source.read(MAX_BYTES+1)
-        if len(raw)>MAX_BYTES:raise ValueError('Datei zu groß, maximal 20 MB')
-        document=json.loads(raw)
-        validate_proposal_document(document)
-        db=validate_backup(args.db)
-        try:
-            db.row_factory=sqlite3.Row
-            db.execute('BEGIN')  # One consistent read snapshot; no write lock or migration.
-            result=check_proposal(db,document)
-            print(dump(result))
-        finally:db.close()
-        if not result['ready_to_stage']:raise SystemExit(2)
-        return
-    if args.command in ('export-json','export-csv'):
-        db=validate_backup(args.db)
-        try:
-            db.row_factory=sqlite3.Row
-            if args.command == 'export-json':
-                print(dump({'schema_version':1,'exported_at':now(),'jobs':jobs(db)}))
-            else:
-                write_new_export(args.destination,export_csv(db))
-        finally: db.close()
-        return
-    if args.command == 'export-research':
-        db=validate_backup(args.db)
-        try:
-            document=export_research(db,args.selected_ids)
-            write_new_export(args.destination,(dump(document)+'\n').encode('utf-8'))
-            print(str(args.destination))
-        finally: db.close()
-        return
-    if args.command in ('preview-viewer-favorites','copy-viewer-favorites'):
-        with args.json.open('rb') as f:raw=f.read(1024*1024+1)
-        ids=viewer_favorite_ids(raw)
-        if args.command == 'copy-viewer-favorites':
-            print(dump(copy_viewer_favorites(args.db,args.destination,raw)))
-        else:
-            db=validate_backup(args.db)
-            try:print(dump(preview_viewer_favorites(db,ids)))
-            finally:db.close()
-        return
-    if args.command == 'backup':
-        db=validate_backup(args.db)
-        try:print(backup(db,args.destination))
-        finally:db.close()
-        return
-    if args.command == 'restore':
-        print(restore(args.source,args.db)); return
     if args.command == 'serve':
-        serve_local(args.db,args.port,container_listener=args.container_listener); return
-    # Validate immutable input bytes before creating or migrating a database.
-    # State-dependent proposal conflicts are still checked under the write lock.
-    if args.command in ('import-csv','stage'):
-        input_path = args.csv if args.command == 'import-csv' else args.json
-        with input_path.open('rb') as source: raw = source.read(MAX_BYTES + 1)
-        if len(raw) > MAX_BYTES: raise ValueError('Datei zu groß, maximal 20 MB')
-        if args.command == 'import-csv':
-            parse_csv(raw)
+        serve_local(args.db, args.port, container_listener=args.container_listener, mode=args.mode)
+    elif args.command == 'inspect-db':
+        print(dump(inspect_database(args.db)))
+    elif args.command == 'backup':
+        with closing(validate_backup(args.db)) as db:
+            print(backup(db, args.destination))
+    elif args.command == 'restore':
+        print(restore(args.source, args.db))
+    elif args.command == 'export-research':
+        with closing(validate_backup(args.db)) as db:
+            document = export_research(db, args.selected_ids)
+            write_new_export(args.destination, (dump(document) + '\n').encode('utf-8'))
+            print(str(args.destination))
+    elif args.command == 'check-proposal':
+        document = strict_json(read_cli_input(args.json))
+        validate_proposal_document(document)
+        with closing(validate_backup(args.db)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute('BEGIN')  # One consistent read snapshot, no write lock or migration.
+            result = check_proposal(db, document)
+            print(dump(result))
+        if not result['ready_to_stage']:
+            raise SystemExit(2)
+    elif args.command == 'stage':
+        print(dump(stage_file(args.db, strict_json(read_cli_input(args.json)))))
+    elif args.command in ('export-json', 'export-csv'):
+        with closing(validate_backup(args.db)) as db:
+            db.row_factory = sqlite3.Row
+            if args.command == 'export-json':
+                print(dump({'schema_version': 1, 'exported_at': now(), 'jobs': jobs(db)}))
+            else:
+                write_new_export(args.destination, export_csv(db))
+    elif args.command == 'import-csv':
+        print(dump(import_csv_file(args)))
+    elif args.command in ('preview-viewer-favorites', 'copy-viewer-favorites'):
+        with args.json.open('rb') as source:
+            raw = source.read(1024 * 1024 + 1)
+        if args.command == 'copy-viewer-favorites':
+            print(dump(copy_viewer_favorites(args.db, args.destination, raw)))
         else:
-            document = json.loads(raw)
-            validate_proposal_document(document)
-    if args.command == 'import-csv':
-        # Preview and default conflict exit must not create/migrate/chmod the target.
-        existing = args.db.exists()
-        reader = validate_backup(args.db) if existing else None
-        try:
-            if reader is not None:reader.execute('BEGIN')
-            preview = csv_import_preview(reader,raw,target_path=args.db)
-        finally:
-            if reader is not None:reader.close()
-        if args.preview:
-            print(dump(preview)); return
-        if ((args.accept_preview is not None and args.accept_preview != preview['preview_token']) or
-                (preview['conflicts'] and not (args.accept_preview or args.keep_existing))):
-            raise CSVImportConflict(preview)
-        if not preview['new_ids'] and (not preview['conflicts'] or args.keep_existing):
-            # Nothing is to be written at this snapshot; do not even chmod/connect RW.
-            result = {'rows':len(preview['unchanged_ids'])+len(preview['conflicts']),
-                      'added':0,'updated':0,'unchanged':len(preview['unchanged_ids'])}
-            if preview['conflicts']:result['skipped'] = len(preview['conflicts'])
-            print(dump(result)); return
-        db = connect(args.db)
-        try:
-            print(dump(import_csv(db,raw,args.csv.name,accept_preview=args.accept_preview,keep_existing=args.keep_existing)))
-        finally:db.close()
-        return
-    db = connect(args.db)
-    try:
-        init(db)
-        if args.command == 'stage':
-            print(dump(stage(db,document)))
-    finally:
-        db.close()
+            ids = viewer_favorite_ids(raw)
+            with closing(validate_backup(args.db)) as db:
+                print(dump(preview_viewer_favorites(db, ids)))
+    else:
+        parser.error('Unbekannter Befehl')
+
 
 if __name__ == '__main__':
+    # Keep JSON, diagnostics and post-write receipts readable when stdout is
+    # redirected through a shell that uses a narrower character set.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='backslashreplace')
     try: main()
     except CSVImportConflict as exc:
         print(dump(exc.preview))

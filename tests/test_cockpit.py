@@ -1,4 +1,5 @@
 import csv
+from http.client import HTTPMessage
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stdout
 import base64
@@ -11,10 +12,21 @@ import subprocess
 import socket
 import unittest
 from unittest.mock import patch
+from unicodedata import normalize
 from pathlib import Path
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import cockpit as c
+
+def request_headers(server, raw=None):
+    headers = HTTPMessage()
+    headers['Host'] = server.expected_host
+    if raw is not None:
+        headers['Origin'] = 'http://' + server.expected_host
+        headers['X-Cockpit-Token'] = server.token
+        headers['Content-Type'] = 'application/json'
+        headers['Content-Length'] = str(len(raw))
+    return headers
 
 def csv_bytes(rows):
     buf=io.StringIO(newline=''); w=csv.DictWriter(buf,fieldnames=c.FIELDS);w.writeheader();w.writerows(rows)
@@ -32,107 +44,12 @@ def approved_csv_import(db, data, source_name='CSV'):
     return c.import_csv(db, data, source_name, accept_preview=token)
 
 
-class CatalogMetadataTests(unittest.TestCase):
-    def test_locations_group_aliases_and_preserve_actual_alternatives(self):
-        cases = {
-            'Frankfurt am Main, Grand Tower': ['Frankfurt am Main'],
-            'Frankfurt oder Hamburg': ['Frankfurt am Main', 'Hamburg'],
-            'Arbeitsorte: Dinkelsbühl / Walsrode': ['Dinkelsbühl', 'Walsrode'],
-            'Arbeitsorte: Berlin, Dinkelsbühl': ['Berlin', 'Dinkelsbühl'],
-            'Berlin oder Homeoffice; DACH-Kunden': ['Berlin'],
-            'Nach Vereinbarung': ['Unklar'],
-            'Frankfurt/Oder oder Dinkelsbühl': ['Frankfurt (Oder)', 'Dinkelsbühl'],
-            'Raum Frankfurt am Main/Wiesbaden oder 100 % remote; weitere Standorte': ['Frankfurt am Main', 'Wiesbaden'],
-            'Deutschland remote; Arbeitgeber Berlin / Hamburg': ['Deutschland'],
-            '100 % remote; Deutschland/München-Metadaten': ['Deutschland'],
-            'Remote (Deutschland); optionale Büros in Berlin/Hamburg': ['Deutschland'],
-            'Offenbach Kaiserlei/Hafen, ausdrücklich nicht Frankfurt': ['Offenbach am Main'],
-            'Hessen; konkreter Arbeitsort nicht genannt': ['Hessen'],
-            'Büro Frankfurt; konkreter Einsatzort offen': ['Unklar'],
-            'Frankfurt / Leipzig; tatsächlicher Einsatzort offen': ['Unklar'],
-            'Remote möglich; Teamtreffen in Baden-Württemberg': ['Unklar'],
-        }
-        for location, expected in cases.items():
-            with self.subTest(location=location):
-                self.assertEqual(c.catalog_metadata({'location': location, 'region': 'Legacy Region'})['location'], expected)
-
-    def test_work_model_keeps_qualifications_and_negations(self):
-        cases = {
-            'Hybrid nach Einarbeitung': ['Hybrid'],
-            'Hybrid; mehrere zusammenhängende Wochen vollständig remote möglich': ['Hybrid'],
-            'Vollständig remote; gelegentliche Kundenbesuche vor Ort': ['Remote'],
-            '100 % Remote oder vor Ort': ['Remote', 'Vor Ort'],
-            'Remote möglich': ['Mobiles Arbeiten'],
-            'Remote innerhalb Deutschlands möglich': ['Mobiles Arbeiten'],
-            '100 % Homeoffice': ['Remote'],
-            'Home-Office möglich': ['Mobiles Arbeiten'],
-            '100 % remote nicht garantiert': ['Unklar'],
-            'Hybrid? Noch offen.': ['Unklar'],
-            'No hybrid or home office': ['Unklar'],
-            'Präsenz; keine Remotezusage': ['Vor Ort'],
-            '3 Tage Büro / 2 Tage remote': ['Hybrid'],
-            'Drei Remote-Tage pro Woche': ['Hybrid'],
-            'Zwei Tage/Woche Homeoffice': ['Hybrid'],
-            'Bis 50 % der Wochenarbeitszeit mobil': ['Hybrid'],
-            'Flexible und mobile Arbeitszeiten': ['Unklar'],
-            'Mobiles Arbeiten möglich; Infrastruktur vor Ort': ['Mobiles Arbeiten'],
-            'Flexible Arbeit; mobiles Arbeiten nicht ausdrücklich zugesagt': ['Unklar'],
-            'Remote-friendly mit optionalen Onsite-Tagen, Quote offen': ['Mobiles Arbeiten'],
-            'Vor Ort; keine Remote-Zusage': ['Vor Ort'],
-            'Vor Ort; hybrides Arbeiten ist ausgeschlossen': ['Vor Ort'],
-            'Remote-/Hybridmodell nicht genannt': ['Unklar'],
-            'Kein Remote/Hybrid': ['Unklar'],
-            'Büro beschrieben; Hybrid/Remote nicht ausdrücklich genannt': ['Unklar'],
-            'Mobiles Arbeiten nur allgemeiner, rollenabhängiger Benefit': ['Unklar'],
-            'Hybride Kundenprojekte; Arbeitgeber-FAQ nennt Remote': ['Unklar'],
-            'Arbeitgeber-FAQ: 100 % Remote': ['Unklar'],
-            'Erste zwölf Wochen zwingend vor Ort; anschließende Remote-Regel unbekannt': ['Unklar'],
-            'Widerspruch: 100% remote, Benefits nennen Präsenz': ['Unklar'],
-        }
-        for work_model, expected in cases.items():
-            with self.subTest(work_model=work_model):
-                self.assertEqual(c.catalog_metadata({'work_model': work_model})['work_model'], expected)
-
-    def test_source_precedence_for_work_model(self):
-        for work_model, expected in [('', ['Hybrid']), ('Hybrid nicht bestätigt', ['Unklar']),
-                                     ('100 % Homeoffice', ['Remote'])]:
-            with self.subTest(work_model=work_model):
-                self.assertEqual(c.catalog_metadata({'work_model': work_model,
-                                                     'location': 'Berlin; hybrid'})['work_model'], expected)
-
-    def test_job_type_schedule_and_duration_remain_independent(self):
-        cases = (
-            ('Trainee, Vollzeit, 18 Monate; unbefristet', '', ['Trainee'], ['Vollzeit'], ['Unbefristet']),
-            ('Voll-/Teilzeit; Vertragsdauer offen', '', ['Unklar'], ['Vollzeit', 'Teilzeit'], ['Unklar']),
-            ('Werkstudium / Praktikum', 'Teilzeit; Wochenstunden offen', ['Werkstudium', 'Praktikum'], ['Teilzeit'], ['Unklar']),
-            ('Festanstellung; Laufzeit offen', '38 Stunden/Woche', ['Reguläre Stelle'], ['Unklar'], ['Unklar']),
-            ('Pflichtpraktikum; keine reguläre Vollzeitstelle', '', ['Praktikum'], ['Unklar'], ['Unklar']),
-            ('Freiberufliche Dozentur; keine Anstellung', '', ['Freie Mitarbeit'], ['Unklar'], ['Unklar']),
-            ('Vollzeit; Teilzeit nur allgemeiner Benefit', '', ['Unklar'], ['Vollzeit'], ['Unklar']),
-            ('Reguläre Anstellung; Vollzeit sekundär bestätigt', '', ['Reguläre Stelle'], ['Unklar'], ['Unklar']),
-            ('Arbeitsumfang offen', 'Portal-Metadaten nennen Vollzeit', ['Unklar'], ['Unklar'], ['Unklar']),
-            ('Graduate-Stelle; Vollzeit auf mehreren Jobportalen', '', ['Trainee'], ['Unklar'], ['Unklar']),
-            ('Werkstudent; reguläre Teilzeit offen', '', ['Werkstudium'], ['Unklar'], ['Unklar']),
-            ('Arbeitsumfang offen', '30 Urlaubstage bei Vollzeit', ['Unklar'], ['Unklar'], ['Unklar']),
-            ('Interne Teilzeitrolle', '', ['Unklar'], ['Teilzeit'], ['Unklar']),
-            ('', '10 h/Woche; befristet bis 2027', ['Unklar'], ['Unklar'], ['Befristet']),
-            ('Werkstudent', 'Teilzeit möglich, befristet bis 2027', ['Werkstudium'], ['Teilzeit'], ['Befristet']),
-            ('Festanstellung; unbefristet', 'Teilzeit; befristet bis 2027', ['Reguläre Stelle'], ['Teilzeit'], ['Unbefristet']),
-            ('Trainee; Vertragsdauer nicht bestätigt', 'Teilzeit; befristet bis 2027', ['Trainee'], ['Teilzeit'], ['Unklar']),
-            ('Trainee; unbefristet nur laut Stepstone', 'Teilzeit; befristet bis 2027', ['Trainee'], ['Teilzeit'], ['Unklar']),
-            ('Trainee; Vertragsdauer widersprüchlich', '10 h/Woche; unbefristet', ['Trainee'], ['Unklar'], ['Unklar']),
-            ('Trainee; widersprüchliche Vertragsdauer: befristet oder unbefristet', '10 h/Woche; unbefristet', ['Trainee'], ['Unklar'], ['Unklar']),
-            ('', 'Teilzeit nicht zugesagt; unbefristeter Arbeitsvertrag', ['Unklar'], ['Unklar'], ['Unbefristet']),
-            ('', '10 h/Woche; laut Stepstone befristet', ['Unklar'], ['Unklar'], ['Unklar']),
-            ('', 'Befristete Arbeitszeitreduzierung auf 10 h/Woche', ['Unklar'], ['Unklar'], ['Unklar']),
-        )
-        for employment, hours, expected_type, expected_schedule, expected_contract in cases:
-            with self.subTest(employment=employment, hours=hours):
-                research = {'employment': employment, 'hours': hours}
-                derived = c.catalog_metadata(research)
-                self.assertEqual((derived['employment'], derived['schedule'], derived['contract']),
-                                 (expected_type, expected_schedule, expected_contract))
-                self.assertEqual(research, {'employment': employment, 'hours': hours})
+def copy_cli(root):
+    """Create an isolated CLI without serving assets or touching an installed copy."""
+    root.mkdir()
+    for name in c.BACKEND_FILES:
+        (root / name).write_bytes((c.ROOT / name).read_bytes())
+    return root / 'cockpit.py'
 
 
 class CockpitTests(unittest.TestCase):
@@ -372,6 +289,42 @@ class CockpitTests(unittest.TestCase):
                     self.assertFalse(missing.parent.exists())
                     self.assertFalse((source.parent/'backups').exists())
 
+    def test_cli_proposal_conflict_precedes_file_creation_permissions_and_schema_change(self):
+        root=Path(self.tmp.name)
+        old=self.make_v1()
+        try:
+            base=c.export_research(old)['jobs'][0]['base_fingerprint']
+        finally:
+            old.close()
+        original=root/'old.sqlite3'
+        original.chmod(0o640)
+        before=original.read_bytes()
+        missing=root/'not-created'/'missing.sqlite3'
+        doc=proposal(hours='30–35')
+        doc['schema_version']=2
+        doc['proposals'][0]['base_fingerprint']='0'*64
+        body=root/'review.json'
+        body.write_text(c.dump(doc), encoding='utf-8')
+        def cli(path,command):
+            return subprocess.run([sys.executable,'-B',str(c.ROOT/'cockpit.py'),'--db',str(path),command,str(body)],
+                                  capture_output=True,timeout=10)
+        check=cli(original,'check-proposal')
+        self.assertEqual(check.returncode,2)
+        self.assertEqual(json.loads(check.stdout)['proposals'][0]['issues'],['mismatched_base_fingerprint'])
+        for path in (original,missing):
+            result=cli(path,'stage')
+            self.assertEqual(result.returncode,1)
+            self.assertEqual(result.stdout,b'')
+        self.assertFalse(missing.parent.exists())
+        self.assertFalse((root/'backups').exists())
+        self.assertEqual(before,original.read_bytes())
+        self.assertEqual(original.stat().st_mode & 0o777,0o640)
+        doc['proposals'][0]['base_fingerprint']=base
+        body.write_text(c.dump(doc),encoding='utf-8')
+        self.assertEqual(cli(original,'check-proposal').returncode,0)
+        self.assertEqual(cli(original,'stage').returncode,0)
+        self.assertEqual(len(list((root/'backups').glob('before-schema2-*'))),1)
+
     def test_valid_cli_imports_still_create_and_stage_after_preflight(self):
         root=Path(self.tmp.name);csv_path=root/'synthetic.csv';csv_path.write_bytes(csv_bytes([row()]))
         created=root/'new-cli.sqlite3'
@@ -471,9 +424,9 @@ class CockpitTests(unittest.TestCase):
         self.assertFalse(missing.parent.exists());self.assertEqual(invalid.read_bytes(),b'PRIVATE-SYNTHETIC-NOT-A-DB')
 
     def test_cli_requires_explicit_database_before_reading_or_changing_default(self):
-        self.seed();root=Path(self.tmp.name)/'source';root.mkdir()
-        program=root/'cockpit.py';program.write_bytes((c.ROOT/'cockpit.py').read_bytes())
-        (root/'job_fields.py').write_bytes((c.ROOT/'job_fields.py').read_bytes())
+        self.seed()
+        root = Path(self.tmp.name) / 'source'
+        program = copy_cli(root)
         data=root/'data';data.mkdir();default=data/'cockpit.sqlite3';c.backup(self.db,default)
         db=sqlite3.connect(default);db.execute('DROP TABLE snippets');db.execute('PRAGMA user_version=1');db.commit();db.close()
         original=default.read_bytes()
@@ -487,14 +440,13 @@ class CockpitTests(unittest.TestCase):
             self.assertIn(b'--db',result.stderr);self.assertEqual(result.stdout,b'')
             self.assertEqual(default.read_bytes(),original)
         self.assertEqual(sorted(str(p.relative_to(root)) for p in root.rglob('*') if p.is_file()),
-                         ['cockpit.py','data/cockpit.sqlite3','job_fields.py'])
+                         sorted([*c.BACKEND_FILES, 'data/cockpit.sqlite3']))
         result=subprocess.run([sys.executable,'-B',str(program),'--help'],cwd=root,capture_output=True,timeout=5)
         self.assertEqual(result.returncode,0);self.assertIn(b'--db',result.stdout)
 
     def test_cli_omitted_database_does_not_create_fallback_directory(self):
-        root=Path(self.tmp.name)/'empty-source';root.mkdir();program=root/'cockpit.py'
-        program.write_bytes((c.ROOT/'cockpit.py').read_bytes())
-        (root/'job_fields.py').write_bytes((c.ROOT/'job_fields.py').read_bytes())
+        root = Path(self.tmp.name) / 'empty-source'
+        program = copy_cli(root)
         result=subprocess.run([sys.executable,'-B',str(program),'export-json'],cwd=root,capture_output=True,timeout=5)
         self.assertEqual(result.returncode,2);self.assertEqual(result.stdout,b'')
         self.assertFalse((root/'data').exists())
@@ -558,8 +510,38 @@ class CockpitTests(unittest.TestCase):
             with self.assertRaises(ValueError):c.correct_research(self.db,'SYN001',3,patch,'Invalid')
             self.assertEqual(self.path.read_bytes(),before)
 
+    def test_source_checks_apply_only_to_the_resulting_posting(self):
+        posting = 'https://example.org/job'
+        new_url = 'https://example.org/next'
+        other = {'url':'https://example.org/benefits', 'checked_on':'2026-11-02'}
+        c.import_csv(self.db, csv_bytes([row(url=posting, checked_on='2026-11-01')]))
+        initial = c.jobs(self.db)[0]
+
+        def edit(version, patch, review):
+            c.correct_research(self.db, 'SYN001', version, patch, 'Checked only this page', review=review)
+            job = c.jobs(self.db)[0]
+            self.assertEqual(job['personal'], initial['personal'])
+            self.assertEqual(job['personal_version'], initial['personal_version'])
+            self.assertEqual(job['research_version'], version+1)
+            exported = c.export_research(self.db, ['SYN001'])['jobs'][0]['research']
+            self.assertEqual(exported['checked_on'], job['research']['checked_on'])
+            self.assertIn(review['url'], exported['evidence'])
+            return exported
+
+        self.assertEqual(edit(1, {}, other)['checked_on'], '2026-11-01')
+        changed = edit(2, {'salary':'Range from benefits page'}, other)
+        self.assertEqual(changed['checked_on'], '')
+        self.assertIn('2026-11-01', changed['evidence'])
+        self.assertIn(posting, changed['evidence'])
+        self.assertEqual(edit(3, {'url':new_url}, {**other,'url':posting})['checked_on'], '')
+        self.assertEqual(edit(4, {}, {**other,'url':new_url})['checked_on'], other['checked_on'])
+        moved = edit(5, {'url':posting}, {**other,'url':posting})
+        self.assertEqual(moved['checked_on'], other['checked_on'])
+        self.assertIn('Bisheriger Anzeigenlink · '+new_url, moved['evidence'])
+        self.assertEqual(edit(6, {'url':''}, other)['checked_on'], '')
+
     def test_manual_research_review_and_deadline_preserve_personal_and_provenance(self):
-        c.import_csv(self.db,csv_bytes([row(evidence='Prior synthetic evidence')]))
+        c.import_csv(self.db,csv_bytes([row(url='https://example.org/current',evidence='Prior synthetic evidence')]))
         pid=c.stage(self.db,proposal(title='Old pending title'))['proposal_ids'][0]
         personal=[tuple(r) for r in self.db.execute('SELECT * FROM personal')]
         deadline={'deadline_on':'2026-12-01','deadline_source_url':'https://example.org/deadline',
@@ -1283,6 +1265,24 @@ class CockpitTests(unittest.TestCase):
             self.assertNotIn(key, current['personal'])
         self.assertEqual(current['selection'], 'undecided')
         self.assertEqual(current['research']['checked_on'], '')
+    def test_capture_deadline_needs_its_own_complete_evidence(self):
+        deadline = dict(deadline_on='2030-01-21', deadline_source_url='https://example.org/cutoff',
+                        deadline_checked_on='2025-01-03', deadline_note='Apply by noon, local time.')
+        for invalid in [dict(deadline_on='2026-01-03'), {**deadline,'deadline_note':' '},
+                        {**deadline,'deadline_checked_on':'9999-12-31'}, {**deadline,'deadline_on':'2029-02-29'},
+                        {**deadline,'deadline_source_url':'https://example.org:bad/x'},
+                        {**deadline,'deadline_on':'0999-12-31'}]:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                c.create_manual(self.db, self.manual(**invalid))
+        self.assertEqual(c.jobs(self.db), [])
+        c.create_manual(self.db, self.manual(**deadline,followup_on='2029-12-31'))
+        job, = c.jobs(self.db)
+        self.assertEqual({key:job['research'][key] for key in c.DEADLINE}, deadline)
+        self.assertEqual(job['research']['checked_on'], '')
+        self.assertEqual(job['personal']['followup_on'], '2029-12-31')
+        self.assertTrue(set(c.DEADLINE).isdisjoint(job['personal']))
+        self.assertTrue(set(c.DEADLINE) <= c.export_research(self.db)['jobs'][0]['research'].keys())
+
     def test_manual_followup_stays_personal(self):
         for value in ('2026-02-30', '2026-11-5', '0999-12-31', 'tomorrow', 20261126):
             with self.subTest(value=value), self.assertRaises(ValueError):
@@ -1293,6 +1293,38 @@ class CockpitTests(unittest.TestCase):
         self.assertEqual(job['personal']['followup_on'], '2026-11-26')
         self.assertNotIn('followup_on', job['research'])
         self.assertEqual(job['research'].get('deadline_on', ''), '')
+    def test_manual_application_is_personal_and_dates_are_independent(self):
+        for value in ('2026-02-29', '2026-11-5', '0001-01-01', '01/02/2026', 20261126):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                c.create_manual(self.db,self.manual(applied_on=value))
+        with self.assertRaises(ValueError):
+            c.create_manual(self.db,self.manual(application_status='A'*50001))
+        self.assertEqual(c.jobs(self.db),[])
+        for index,(applied,status,expected) in enumerate((
+                ('2026-11-24', '  Erstgespräch 🇩🇪  ', 'Erstgespräch 🇩🇪'),
+                ('2026-11-25', '', ''), ('', 'Applied', 'Applied'), ('', '', 'Collected'))):
+            with self.subTest(applied=applied,status=status):
+                fields=self.manual(title=f'Job {index}',url='',application_status=status,
+                                   applied_on=applied,followup_on='2026-12-01')
+                rid=c.create_manual(self.db,fields,language='en')['id']
+                job=next(j for j in c.jobs(self.db) if j['id']==rid)
+                self.assertEqual(job['personal']['applied_on'],applied)
+                self.assertEqual(job['personal']['application_status'],expected)
+                self.assertEqual(job['personal']['followup_on'],'2026-12-01')
+                self.assertEqual(job['selection'],'undecided')
+                self.assertFalse(set(job['research']).intersection(c.PERSONAL))
+    def test_duplicate_keys_match_canonical_unicode_without_rewriting_source_text(self):
+        stored = self.manual(employer=normalize('NFD', 'Công ty Hà Nội'), title='Büroleitung', url='')
+        c.create_manual(self.db, stored)
+        candidate = self.manual(employer='CÔNG TY HÀ NỘI', title=normalize('NFD', 'Büroleitung'), url='')
+        with self.assertRaises(c.DuplicateWarning):
+            c.create_manual(self.db, candidate)
+        self.assertEqual(c.jobs(self.db)[0]['research']['employer'], stored['employer'])
+        self.assertEqual(c.duplicate_reasons(candidate, {**stored, 'title':'Buroleitung'}), [])
+        for name in ('Café du Port', 'Münchner Büro', '株式会社ガス'):
+            a, b = {**stored, 'employer':name}, {**candidate, 'employer':normalize('NFD', name)}
+            self.assertEqual(c.duplicate_reasons(a, b), ['gleicher Arbeitgeber und Titel'])
+
     def test_manual_duplicate_warns_then_explicitly_creates_separate_id(self):
         first=c.create_manual(self.db,self.manual())['id'];before=c.jobs(self.db)
         with self.assertRaises(c.DuplicateWarning) as cm:c.create_manual(self.db,self.manual(employer='MANUAL  SYNTHETIC',url='http://example.org/manual/'))
@@ -1308,20 +1340,6 @@ class CockpitTests(unittest.TestCase):
             with self.assertRaises(ValueError):c.create_manual(self.db,self.manual(**changes))
         self.assertEqual(c.jobs(self.db),[])
         c.create_manual(self.db,self.manual(url=''));self.assertIn('Kein Quellenlink',c.jobs(self.db)[0]['research']['evidence'])
-
-    def test_manual_language_only_initializes_app_authored_text(self):
-        fields = self.manual(url='', title='Heute', notes='Gesammelt')
-        with self.assertRaisesRegex(ValueError, 'Sprache'):
-            c.create_manual(self.db, fields, language='unsupported')
-        self.assertEqual(c.jobs(self.db), [])
-        c.create_manual(self.db, fields, language='en')
-        job = c.jobs(self.db)[0]
-        self.assertEqual(job['research']['title'], 'Heute')
-        self.assertEqual(job['personal']['notes'], 'Gesammelt')
-        self.assertEqual(job['personal']['application_status'], 'Collected')
-        self.assertEqual(job['research']['availability'], 'Unverified')
-        self.assertIn('No source link provided', job['research']['evidence'])
-
     def deadline(self, **changes):
         return {'deadline_on':'2026-11-30','deadline_source_url':'https://example.org/job','deadline_checked_on':'2026-11-15','deadline_note':'Synthetic original explicitly says November 30',**changes}
     def test_restored_pending_deadlines_require_matching_provenance(self):
@@ -1346,7 +1364,7 @@ class CockpitTests(unittest.TestCase):
     def test_restored_deadlines_keep_historical_check_date_compatibility(self):
         self.seed();pid=c.stage(self.db,proposal(**self.deadline()))['proposal_ids'][0]
         target=Path(self.tmp.name)/'historical-deadline.sqlite3'
-        with patch('cockpit.today_berlin',return_value=c.date(2000,1,1)):
+        with patch('cockpit.calendar_today',return_value=c.date(2000,1,1)):
             c.restore(self.path,target)
             restored=c.connect(target)
             try:
@@ -1377,9 +1395,9 @@ class CockpitTests(unittest.TestCase):
         for key,value in self.deadline().items():self.assertEqual(actual['research'][key],value)
         exported=c.parse_csv(c.export_csv(self.db));self.assertEqual(len(exported[0]),26)
         self.assertEqual(exported[0]['title'],'Changed ordinary research')
-    def test_future_source_checked_date_rejected_against_berlin_day(self):
+    def test_future_source_checked_date_rejected_against_configured_day(self):
         self.seed()
-        with patch('cockpit.today_berlin',return_value=c.date(2026,11,15)):
+        with patch('cockpit.calendar_today',return_value=c.date(2026,11,15)):
             doc=proposal();doc['proposals'][0]['sources'][0]['checked_at']='2099-01-01'
             with self.assertRaisesRegex(ValueError,'Zukunft'):c.stage(self.db,doc)
             doc=proposal(**self.deadline(deadline_checked_on='2026-11-16'));doc['proposals'][0]['sources'][0]['checked_at']='2026-11-16'

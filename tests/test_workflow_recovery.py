@@ -4,13 +4,14 @@ import io
 import json
 from pathlib import Path
 import shlex
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 import cockpit as c
-from test_cockpit import csv_bytes, proposal, row
+from test_cockpit import csv_bytes, proposal, request_headers, row
 
 
 class WorkflowRecoveryTests(unittest.TestCase):
@@ -27,7 +28,7 @@ class WorkflowRecoveryTests(unittest.TestCase):
             db=self.db, token='synthetic-token', expected_host='127.0.0.1:19877',
             server_address=('127.0.0.1', 19877), container_listener=False, application_build=None,
         )
-        self.handler.headers = {'Host': self.handler.server.expected_host}
+        self.handler.headers = request_headers(self.handler.server)
         self.handler.send = Mock()
 
     def test_concurrent_acceptance_never_splits_the_workspace_snapshot(self):
@@ -56,15 +57,29 @@ class WorkflowRecoveryTests(unittest.TestCase):
         self.assertEqual(refreshed['jobs'][0]['research_version'], 2)
         self.assertEqual(refreshed['proposals'][0]['state'], 'accepted')
 
+    def test_temporary_demo_declines_restore_before_creating_a_copy(self):
+        self.handler.server.temporary_demo = True
+        self.handler.path = '/api/state'
+        self.handler.do_GET()
+        self.assertTrue(self.handler.send.call_args.args[1]['temporary_demo'])
+        self.handler.path = '/api/restore-copy'
+        raw = json.dumps({'sqlite_base64': base64.b64encode(self.db.serialize()).decode()}).encode()
+        self.handler.headers = request_headers(self.handler.server, raw)
+        self.handler.rfile = io.BytesIO(raw)
+        with patch.object(c, 'restore_uploaded_copy') as restore:
+            self.handler.do_POST()
+            restore.assert_not_called()
+        status, response = self.handler.send.call_args.args
+        self.assertEqual(status, 400)
+        self.assertIn('Demo', response['error'])
+        self.assertFalse(list(self.path.parent.glob('restored-*')))
+
+    @patch.dict('os.environ', {'JOBCOCKPIT_TIMEZONE': 'Europe/Berlin'})
     def test_restore_handoff_matches_the_server_deployment(self):
         self.handler.path = '/api/restore-copy'
         active_before = self.path.read_bytes()
         data = json.dumps({'sqlite_base64': base64.b64encode(self.db.serialize()).decode()}).encode()
-        self.handler.headers.update({
-            'Origin': 'http://' + self.handler.server.expected_host,
-            'X-Cockpit-Token': self.handler.server.token,
-            'Content-Type': 'application/json', 'Content-Length': str(len(data)),
-        })
+        self.handler.headers = request_headers(self.handler.server, data)
         for container in (False, True):
             with self.subTest(container=container):
                 self.handler.server.container_listener = container
@@ -87,12 +102,12 @@ class WorkflowRecoveryTests(unittest.TestCase):
                 if container:
                     self.assertEqual(result['start_mode'], 'container')
                     self.assertEqual(command, [
-                        'env', 'JOBCOCKPIT_DB=' + result['filename'], 'JOBCOCKPIT_PORT=19877',
+                        'env', 'JOBCOCKPIT_DB=' + result['filename'], 'JOBCOCKPIT_DB_MODE=existing', 'JOBCOCKPIT_PORT=19877',
                         'docker', 'compose', 'up', '-d', 'app',
                     ])
                 else:
                     self.assertEqual(result['start_mode'], 'native')
                     self.assertEqual(command, [
-                        'python3', str(c.ROOT / 'cockpit.py'), '--db', result['path'],
-                        'serve', '--port', '19877',
+                        sys.executable, '-B', str(c.ROOT / 'cockpit.py'), '--db', result['path'],
+                        'serve', '--mode', 'existing', '--port', '19877',
                     ])

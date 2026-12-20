@@ -108,8 +108,13 @@ class TestServerGuards(unittest.TestCase):
             handler.command='GET'
             handler.log_message('SECRET formatting argument %s','SECRET')
             handler.path='/api/state?token=PRIVATE'
-            handler.log_message('ignored')
-        self.assertEqual(log.getvalue(),'- -\nGET -\nGET /api/state\n')
+            handler.log_request(200)
+            handler.path='/api/personal-note'
+            handler.log_request(404)
+            handler.command='PRIVATE'
+            handler.log_request(501)
+        self.assertEqual(log.getvalue().splitlines(), [
+            'HTTP-Anfrage unterbrochen.', 'HTTP-Anfrage unterbrochen.', 'GET 200', 'GET 404', '- 501'])
 
 
     def test_exited_process_is_rejected_before_readiness_probe(self):
@@ -125,8 +130,19 @@ class TestServerGuards(unittest.TestCase):
                 with self.assertRaises(RuntimeError):wait_for_test_server(process,'http://127.0.0.1:1','/synthetic/expected.sqlite3')
 
 class HTTPTests(unittest.TestCase):
+    def open_test_url(self, url, *, timeout=3):
+        # HTTPError is also a response. Allow assertions to read the error
+        # body and close the stream even if an assertion fails midway.
+        try:
+            response = urllib.request.urlopen(url, timeout=timeout)
+        except urllib.error.HTTPError as error:
+            self.addCleanup(error.close)
+            raise
+        self.addCleanup(response.close)
+        return response
+
     def test_single_job_handoff_is_research_only(self):
-        with urllib.request.urlopen(self.base+'/api/research-context?id=SYN001') as response:
+        with self.request('/api/research-context?id=SYN001') as response:
             self.assertIn('recherche-SYN001.json',response.headers['Content-Disposition'])
             context = json.load(response)
         self.assertEqual(context['selection']['requested_ids'],['SYN001'])
@@ -136,7 +152,7 @@ class HTTPTests(unittest.TestCase):
         self.assertFalse(set(job['research']) & {*c.PERSONAL,'fit','match_url','metadata_url','sources_url'})
         for query in ('','?id=','?id=UNKNOWN','?id=SYN001&id=SYN002','?id=../','?all=1'):
             with self.subTest(query=query), self.assertRaises(urllib.error.HTTPError) as error:
-                urllib.request.urlopen(self.base+'/api/research-context'+query)
+                self.request('/api/research-context'+query)
             self.assertEqual(error.exception.code,400)
 
     @classmethod
@@ -157,7 +173,59 @@ class HTTPTests(unittest.TestCase):
         hdr={'Content-Type':'application/json','Origin':self.base,'X-Cockpit-Token':self.state['csrf']}
         if headers:hdr.update(headers)
         req=urllib.request.Request(self.base+path,data=None if body is None else json.dumps(body).encode(),headers=hdr)
-        return urllib.request.urlopen(req,timeout=3)
+        return self.open_test_url(req)
+    def test_incomplete_live_join_cannot_turn_into_a_successful_empty_read(self):
+        with sqlite3.connect(self.path) as db:
+            stored = db.execute("SELECT * FROM personal WHERE job_id='SYN001'").fetchone()
+            self.assertIsNotNone(stored)
+            db.execute("DELETE FROM personal WHERE job_id='SYN001'")
+        try:
+            for path in ('/api/state', '/api/export.csv'):
+                with self.subTest(path=path):
+                    with self.assertRaises(urllib.error.HTTPError) as failure:
+                        self.request(path)
+                    with failure.exception as response:
+                        self.assertEqual(response.code, 503)
+                        self.assertNotIn('Content-Disposition', response.headers)
+                        detail = json.load(response)['error']
+                        self.assertIn('unvollständig', detail)
+                        self.assertNotIn('SYN001', detail)
+        finally:
+            with db:
+                placeholders = ','.join('?' for _ in stored)
+                db.execute('INSERT INTO personal VALUES (' + placeholders + ')', stored)
+            db.close()
+        with self.request('/api/state') as response:
+            self.assertIn('SYN001', {job['id'] for job in json.load(response)['jobs']})
+
+    def test_downloads_check_browser_session_without_putting_tokens_in_urls(self):
+        for route in ('/api/backup', '/api/export.csv', '/api/research-context?id=SYN001'):
+            with self.subTest(route=route):
+                with self.request(route,headers={'Sec-Fetch-Mode':'cors'}) as response:
+                    self.assertEqual(response.getheader('X-Cockpit-Download'), 'session-checked')
+                    self.assertNotIn(self.state['csrf'], str(response.headers))
+                    self.assertTrue(response.read())
+                for headers in ({}, {'X-Cockpit-Token':'different'}, {'X-Cockpit-Token':'ü'}, {'Sec-Fetch-Mode':'navigate'}):
+                    request = urllib.request.Request(self.base+route, headers=headers)
+                    with self.assertRaises(urllib.error.HTTPError) as error:
+                        self.open_test_url(request)
+                    self.assertEqual(error.exception.code, 403)
+                    self.assertIsNone(error.exception.headers.get('Content-Disposition'))
+                    self.assertEqual(set(json.load(error.exception)), {'error'})
+
+    def test_private_api_rejects_foreign_browser_origins_even_with_a_token(self):
+        for route in ('/api/state', '/api/calendar', '/api/backup', '/api/research-context?id=SYN001'):
+            with self.request(route, headers={'Sec-Fetch-Site': 'same-origin'}) as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.headers['Cross-Origin-Resource-Policy'], 'same-origin')
+            for headers in ({'Sec-Fetch-Site': 'cross-site'}, {'Sec-Fetch-Site': 'same-site'},
+                            {'Sec-Fetch-Site': 'none'}, {'Origin': 'http://127.0.0.1:1'}, {'Origin': 'null'}):
+                with self.subTest(route=route, headers=headers), self.assertRaises(urllib.error.HTTPError) as error:
+                    self.request(route, headers=headers)
+                self.assertEqual(error.exception.code, 403)
+                self.assertEqual(set(json.load(error.exception)), {'error'})
+                self.assertNotIn('Content-Disposition', error.exception.headers)
+
     def test_idle_browser_connection_does_not_block_http(self):
         # A partial request reproduces a browser connection that sends no full headers.
         with socket.create_connection(('127.0.0.1',self.port),timeout=c.Handler.timeout+3) as idle:
@@ -185,9 +253,33 @@ class HTTPTests(unittest.TestCase):
         self.assertNotIn('catalog', exported)
         self.assertEqual(exported['research']['location'], after['research']['location'])
         with self.assertRaises(urllib.error.HTTPError) as err:self.request('/api/correct-research',body)
-        self.assertEqual(err.exception.code,400)
+        self.assertEqual(err.exception.code,409)
         with self.assertRaises(urllib.error.HTTPError) as err:self.request('/api/correct-research',{**body,'version':result['version']},{'X-Cockpit-Token':'wrong'})
         self.assertEqual(err.exception.code,403)
+
+    def test_correction_marker_is_scoped_to_one_research_version(self):
+        fields={'employer':'Synthetic correction marker','title':'Example role','url':'',
+                'location':'','employment':'','priority':'','notes':'','next_step':''}
+        with self.request('/api/manual',{'fields':fields}) as r:
+            rid=json.load(r)['id']
+        def latest():
+            with self.request('/api/state') as r:
+                return next(j for j in json.load(r)['jobs'] if j['id']==rid)
+        edit={'id':rid,'version':latest()['research_version'],'patch':{'location':'Kiel'},
+              'reason':'Ortsangabe korrigiert','edit_id':'EDIT-0123456789ABCDEF'}
+        with self.assertRaises(urllib.error.HTTPError) as err:
+            self.request('/api/correct-research',{**edit,'edit_id':'untrusted'})
+        self.assertEqual(err.exception.code,400)
+        with self.request('/api/correct-research',edit) as r:
+            receipt=json.load(r)
+            self.assertEqual(receipt['edit_id'],edit['edit_id'])
+            version=receipt['version']
+        self.assertEqual(latest()['last_correction_id'],edit['edit_id'])
+        with self.request('/api/research-context?id='+edit['id']) as r:
+            self.assertNotIn('last_correction_id',json.load(r)['jobs'][0])
+        with self.request('/api/correct-research',{**edit,'version':version,'edit_id':None,'patch':{'location':'Berlin'}}):
+            pass
+        self.assertNotIn('last_correction_id',latest())
 
     def test_manual_review_http_roundtrip(self):
         fields={'employer':'Synthetic review HTTP','title':'Synthetic review role','url':'https://example.org/review-http','location':'','employment':'','priority':'','notes':'Protected review note','next_step':''}
@@ -214,30 +306,115 @@ class HTTPTests(unittest.TestCase):
                 self.assertEqual(r.status,200)
                 self.assertIn("frame-ancestors 'none'",r.headers['Content-Security-Policy'])
                 self.assertEqual(r.headers['Cache-Control'],'no-store')
+                self.assertEqual(r.headers['Cross-Origin-Resource-Policy'],'same-origin')
                 self.assertEqual(r.headers['Content-Type'],mime)
                 self.assertEqual(r.read(),(c.ROOT/filename).read_bytes())
-        for path in ['/cockpit.py','/job_fields.py','/../cockpit.py','/data/cockpit.sqlite3']:
+        backend_paths = ['/' + name for name in c.BACKEND_FILES]
+        for path in [*backend_paths, '/../cockpit.py', '/data/cockpit.sqlite3']:
             with self.assertRaises(urllib.error.HTTPError) as cm:self.request(path)
             self.assertEqual(cm.exception.code,404)
-    def test_calendar_read_is_uncached_and_returns_only_berlin_day(self):
+    def test_calendar_read_is_uncached_and_returns_only_configured_day(self):
         with self.request('/api/backup') as response:snapshot=response.read()
-        before=c.today_berlin().isoformat()
+        before=c.calendar_today().isoformat()
         with self.request('/api/calendar') as response:
             self.assertEqual(response.headers['Cache-Control'],'no-store')
             calendar=json.load(response)
         self.assertEqual(set(calendar),{'calendar_today','calendar_timezone'})
-        self.assertEqual(calendar['calendar_timezone'],'Europe/Berlin')
-        self.assertIn(calendar['calendar_today'],{before,c.today_berlin().isoformat()})
+        self.assertEqual(calendar['calendar_timezone'],c.calendar_timezone())
+        self.assertIn(calendar['calendar_today'],{before,c.calendar_today().isoformat()})
         with self.request('/api/backup') as response:self.assertEqual(response.read(),snapshot)
 
     def test_state_identifies_active_database_and_application_build_without_writes(self):
         with self.request('/api/backup') as response:before=response.read()
         with self.request('/api/state') as response:state=json.load(response)
-        self.assertEqual(state['active_database'],{'name':self.path.name,'path':str(self.path.resolve())})
+        self.assertEqual(state['active_database'],{'name':self.path.name,'path':str(self.path.resolve()),
+                                                  'file_key':c.workspace_file_key(self.path.resolve())})
         self.assertEqual(state['application_build'], c.application_build(c.ROOT))
         with self.request('/api/backup') as response:self.assertEqual(response.read(),before)
+
+    def test_recommendations_only_attach_to_matching_jobs_in_the_private_view(self):
+        manifest = self.path.with_name(self.path.name + '.recommendations.json')
+        self.addCleanup(manifest.unlink, missing_ok=True)
+
+        def job():
+            with self.request('/api/state') as response:
+                return next(j for j in json.load(response)['jobs'] if j['id'] == 'SYN001')
+
+        before = job()
+        identity = {key:before['research'][key] for key in ('employer','title','url')}
+        tip = dict(rank=2, note='Synthetic tip', sources=['https://example.org/posting'])
+        entry = {**identity, **tip}
+        document = dict(label='Test', jobs={'SYN001':entry})
+        manifest.write_text(json.dumps(document))
+        self.assertEqual(job(), {**before, 'recommendation':dict(label='Test', **tip)})
+        with self.request('/api/research-context?id=SYN001') as response:
+            self.assertNotIn(b'Synthetic tip', response.read())
+        for patch in [dict(title='Other'),dict(employer='Other'),dict(url='https://example.org/other'),
+                      dict(rank=True),dict(rank=0),dict(note=' '),dict(sources=['javascript:alert(1)'])]:
+            with self.subTest(patch=patch):
+                manifest.write_text(json.dumps(dict(label='Test', jobs={'SYN001':{**entry, **patch}})))
+                self.assertEqual(job(), before)
+        document['jobs']['SYN002'] = entry
+        manifest.write_text(json.dumps(document))
+        self.assertEqual(job(), before)
+        manifest.write_bytes(b'{')
+        self.assertEqual(job(), before)
+
+    def test_state_review_list_is_database_specific_read_only_and_all_or_nothing(self):
+        manifest = self.path.with_name(self.path.name + '.review-list.json')
+        other_manifest = self.path.with_name('other.sqlite3.review-list.json')
+        self.addCleanup(manifest.unlink, missing_ok=True)
+        self.addCleanup(other_manifest.unlink, missing_ok=True)
+        review_list = {'label': 'Ausgewählte Stellen', 'ids': ['SYN001']}
+        valid = json.dumps(review_list, ensure_ascii=False).encode('utf-8')
+
+        def state():
+            with self.request('/api/state') as response:
+                return json.load(response)
+
+        with self.request('/api/backup') as response:
+            backup = response.read()
+        original_jobs = state()['jobs']
+        other_manifest.write_bytes(valid)
+        self.assertNotIn('review_list', state())
+        manifest.write_bytes(valid)
+        available = state()
+        self.assertEqual(available['review_list'], review_list)
+        self.assertEqual(available['jobs'], original_jobs)
+
+        invalid = {
+            'truncated': valid[:-1],
+            'malformed UTF-8': b'\xff',
+            'oversized': valid + b' ' * c.MAX_REVIEW_LIST_BYTES,
+            'duplicate key': b'{"label":"A","ids":["Unknown"],"ids":["SYN001"]}',
+            'duplicate ID': b'{"label":"A","ids":["SYN001","SYN001"]}',
+            'stale ID': b'{"label":"A","ids":["SYN001","STALE-REVIEW-LIST"]}',
+            'empty membership': b'{"label":"A","ids":[]}',
+            'invalid ID type': b'{"label":"A","ids":["SYN001",1]}',
+            'unencodable label': b'{"label":"\\ud800","ids":["SYN001"]}',
+            'unexpected field': b'{"label":"A","ids":["SYN001"],"include_all":true}',
+        }
+        for reason, content in invalid.items():
+            with self.subTest(reason=reason):
+                manifest.write_bytes(content)
+                unavailable = state()
+                self.assertNotIn('review_list', unavailable)
+                self.assertEqual(unavailable['jobs'], original_jobs)
+
+        manifest.unlink()
+        manifest.mkdir()
+        try:
+            self.assertNotIn('review_list', state())
+        finally:
+            manifest.rmdir()
+        manifest.write_bytes(valid)
+        self.assertEqual(state()['review_list'], review_list)
+        with self.request('/api/backup') as response:
+            self.assertEqual(response.read(), backup)
+
     def test_reject_cross_origin_host_and_missing_token(self):
-        for headers in [{'Origin':'https://example.org'},{'X-Cockpit-Token':''},{'Host':'evil.example'}]:
+        for headers in [{'Origin':'https://example.org'},{'X-Cockpit-Token':''},{'Host':'evil.example'},
+                        {'Sec-Fetch-Site':'same-site'}]:
             with self.assertRaises(urllib.error.HTTPError) as cm:self.request('/api/proposals',proposal(),headers)
             self.assertEqual(cm.exception.code,403)
     def test_port_mapping_aliases_do_not_bypass_exact_authority(self):
@@ -274,6 +451,13 @@ class HTTPTests(unittest.TestCase):
         with self.request('/api/manual',{'fields':fields}) as r:rid=json.load(r)['id']
         with self.assertRaises(urllib.error.HTTPError) as cm:self.request('/api/manual',{'fields':fields})
         self.assertEqual(cm.exception.code,409);warning=json.load(cm.exception);self.assertEqual(warning['duplicates'][0]['id'],rid)
+        options = dict(fields,notes='Keep these personal',work_model='Hybrid',hours='32',deadline_on='2027-01-20',
+                       deadline_source_url=fields['url'],deadline_checked_on='2020-12-01',deadline_note='From listing')
+        with self.assertRaises(urllib.error.HTTPError) as changed:
+            self.request('/api/manual',{'fields':options})
+        match, = json.load(changed.exception)['duplicates']
+        self.assertEqual(match['research_version'],1)
+        self.assertCountEqual(match['update_fields'],['hours','work_model','deadline_on'])
         with self.request('/api/manual',{'fields':fields,'confirmed_duplicates':[rid]}) as r:self.assertNotEqual(json.load(r)['id'],rid)
     def test_proposal_duplicate_http_warning_and_reject(self):
         doc=proposal('HTTP-AGENT-DUP',0,employer='Synthetic Example',title='Synthetic Coordinator',url='https://example.org/job',evidence='Synthetic only')
@@ -365,23 +549,24 @@ class HTTPTests(unittest.TestCase):
             try:
                 state = wait_for_test_server(process,base,database)
                 self.assertNotIn('application_build', state)
-                with urllib.request.urlopen(base+'/api/backup',timeout=1) as r:before=r.read()
+                backup=urllib.request.Request(base+'/api/backup',headers={'X-Cockpit-Token':state['csrf']})
+                with urllib.request.urlopen(backup,timeout=1) as r:before=r.read()
                 for case,raw in [('missing',None),('malformed',b'{"SYNTHETIC_PRIVATE_CONTENT":'),('encoding',b'\xffSYNTHETIC_PRIVATE_CONTENT')]:
                     with self.subTest(case=case):
                         if raw is not None:example.write_bytes(raw)
                         with self.assertRaises(urllib.error.HTTPError) as cm:
-                            urllib.request.urlopen(base+'/proposal.example.json',timeout=3)
+                            self.open_test_url(base+'/proposal.example.json')
                         response=cm.exception
                         self.assertEqual(response.code,503)
                         self.assertEqual(response.headers['Cache-Control'],'no-store')
                         self.assertIsNone(response.headers.get('Content-Disposition'))
                         self.assertEqual(json.load(response),{'error':'Die Beispielvorlage ist derzeit nicht verfügbar. Bitte die lokale Installation prüfen.'})
-                        with urllib.request.urlopen(base+'/api/backup',timeout=3) as r:self.assertEqual(r.read(),before)
+                        with urllib.request.urlopen(backup,timeout=3) as r:self.assertEqual(r.read(),before)
                 # A corrected installation recovers without restarting or touching data.
                 example.write_text('{"synthetic":true}',encoding='utf-8')
                 with urllib.request.urlopen(base+'/proposal.example.json',timeout=3) as r:
                     self.assertEqual(r.status,200);self.assertEqual(json.load(r),{'synthetic':True})
-                with urllib.request.urlopen(base+'/api/backup',timeout=3) as r:self.assertEqual(r.read(),before)
+                with urllib.request.urlopen(backup,timeout=3) as r:self.assertEqual(r.read(),before)
             finally:
                 process.terminate();_,errors=process.communicate(timeout=5)
             self.assertNotIn(b'Traceback',errors)
@@ -409,8 +594,11 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(read_job(), initial)
         for version, decision in enumerate(('pass', 'saved', 'undecided'), start=1):
             with self.request('/api/selection', {**body, 'version': version, 'decision': decision}) as response:
-                self.assertEqual(json.load(response), {'id': rid, 'version': version + 1, 'decision': decision})
+                receipt = json.load(response)
+                event = receipt.pop('event')
+                self.assertEqual(receipt, {'id': rid, 'version': version + 1, 'decision': decision})
             current = read_job()
+            self.assertEqual(current['activity'][0], event)
             self.assertEqual(current['selection'], decision)
             self.assertEqual(current['favorite'], decision == 'saved')
             self.assertEqual(current['personal'], initial['personal'])
@@ -428,8 +616,11 @@ class HTTPTests(unittest.TestCase):
         with self.request('/api/manual',{'fields':fields}) as r:rid=json.load(r)['id']
         with self.request('/api/state') as r:j=next(j for j in json.load(r)['jobs'] if j['id']==rid)
         for favorite,version in [(True,1),(False,2)]:
-            with self.request('/api/personal',{'id':rid,'personal':j['personal'],'version':version,'favorite':favorite,'cover_letter_draft':'Synthetic draft'}) as r:self.assertEqual(json.load(r)['version'],version+1)
+            with self.request('/api/personal',{'id':rid,'personal':j['personal'],'version':version,'favorite':favorite,'cover_letter_draft':'Synthetic draft'}) as r:
+                receipt = json.load(r)
             with self.request('/api/state') as r:current=next(j for j in json.load(r)['jobs'] if j['id']==rid)
+            self.assertEqual(receipt, {'id':rid, 'version':version+1, 'event':current['activity'][0]})
+            self.assertEqual('cover_letter_draft' in receipt['event']['fields'], version == 1)
             self.assertEqual(current['favorite'],favorite);self.assertEqual(current['personal'],j['personal']);self.assertEqual(current['cover_letter_draft'],'Synthetic draft')
         with self.assertRaises(urllib.error.HTTPError) as cm:self.request('/api/personal',{'id':rid,'personal':j['personal'],'version':3,'favorite':'yes'})
         self.assertEqual(cm.exception.code,400)
@@ -439,10 +630,24 @@ class HTTPTests(unittest.TestCase):
         with self.request('/api/snippets',doc) as r:created=json.load(r)
         with self.request('/api/snippets',{**created,'body':'Edited synthetic text'}) as r:self.assertEqual(json.load(r)['version'],2)
         with self.assertRaises(urllib.error.HTTPError) as cm:self.request('/api/snippets',created)
-        self.assertEqual(cm.exception.code,400)
+        self.assertEqual(cm.exception.code,409)
         with self.request('/api/state') as r:state=json.load(r)
         item=next(s for s in state['snippets'] if s['id']==created['id']);self.assertEqual(item['body'],'Edited synthetic text')
         self.assertNotIn('Synthetic reusable text',state['jobs'][0]['cover_letter_draft'])
+
+    def test_snippet_create_identity_cannot_repeat_or_overwrite(self):
+        doc={'id':'TEXT-0123456789ABCDEF','version':0,'title':' Genau ','body':'Text bleibt exakt. '}
+        with self.request('/api/snippets',doc) as r:
+            self.assertEqual(json.load(r),{**doc,'title':'Genau','version':1})
+        for invalid,code in [({'body':'Oops'},409),({'id':'TEXT-X'},400),
+                             ({'version':2**64},400),({'version':False},400)]:
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                self.request('/api/snippets',{**doc,**invalid})
+            self.assertEqual(cm.exception.code,code)
+        with self.request('/api/state') as r:
+            matches=[s for s in json.load(r)['snippets'] if s['id']==doc['id']]
+        self.assertEqual(len(matches),1)
+        self.assertEqual((matches[0]['body'],matches[0]['version']),(doc['body'],1))
 
     def test_write_state_backup_and_export(self):
         p={**self.state['jobs'][0]['personal'],'notes':'Synthetic HTTP edit'}
@@ -452,7 +657,7 @@ class HTTPTests(unittest.TestCase):
         with self.request('/api/state') as r:updated=json.load(r)
         self.assertEqual(next(j for j in updated['jobs'] if j['id']=='SYN001')['personal']['notes'],'Synthetic HTTP edit')
         self.assertEqual(next(j for j in updated['jobs'] if j['id']=='SYN001')['cover_letter_draft'],'HTTP protected draft')
-        self.assertEqual(updated['calendar_timezone'],'Europe/Berlin')
+        self.assertEqual(updated['calendar_timezone'],c.calendar_timezone())
         self.assertRegex(updated['calendar_today'],r'^\d{4}-\d{2}-\d{2}$')
         with self.request('/api/export.csv') as r:self.assertEqual(next(j for j in c.parse_csv(r.read()) if j['id']=='SYN001')['title'],'Updated synthetic title')
         with self.request('/api/backup') as r:raw=r.read()

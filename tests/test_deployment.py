@@ -15,24 +15,21 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import cockpit as c
 from test_http import free_test_port,wait_for_test_server
 
-RUNTIME_FILES = ('cockpit.py', 'job_fields.py', 'proposal.example.json', 'static/index.html', 'static/app.js',
-                 'static/locale.js', 'static/locale-page.js', 'static/locale-server.js',
-                 'static/planning.js', 'static/finder.js', 'static/style.css',
-                 'static/dashboard.css', 'static/detail.css', 'static/tools.css',
-                 'static/proposal.example.csv')
-
 
 class RuntimeBuildTests(unittest.TestCase):
+    def test_server_can_queue_a_page_of_assets_while_busy(self):
+        self.assertGreaterEqual(c.HTTPServer.request_queue_size, len(c.STATIC_FILES))
+
     def test_only_shipped_program_files_determine_the_build(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / 'static').mkdir()
-            for name in RUNTIME_FILES:
+            for name in c.RUNTIME_FILES:
                 (root / name).write_bytes(b'original')
             expected = c.application_build(root)
             self.assertRegex(expected, r'^[0-9a-f]{16}$')
             (root / 'unrelated.sqlite3').write_bytes(b'synthetic')
-            for name in RUNTIME_FILES:
+            for name in c.RUNTIME_FILES:
                 with self.subTest(name=name):
                     (root / name).write_bytes(b'changed')
                     self.assertNotEqual(c.application_build(root), expected)
@@ -48,7 +45,7 @@ class ReadOnlySourceTests(unittest.TestCase):
         self.root=Path(self.tmp.name).resolve()
         self.source=self.root/'source';self.source.mkdir()
         (self.source/'static').mkdir()
-        for relative in RUNTIME_FILES:
+        for relative in c.RUNTIME_FILES:
             shutil.copyfile(c.ROOT/relative,self.source/relative)
         self.source_before={str(p.relative_to(self.source)):p.read_bytes()
                             for p in self.source.rglob('*') if p.is_file()}

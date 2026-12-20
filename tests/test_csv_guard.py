@@ -35,6 +35,20 @@ class CSVGuardTests(unittest.TestCase):
     def snapshot(self):
         return {t: [tuple(r) for r in self.db.execute('SELECT * FROM ' + t)] for t in c.SCHEMA}
 
+    def test_missing_personal_record_never_makes_a_job_look_new(self):
+        with self.db:
+            self.db.execute("DELETE FROM personal WHERE job_id='SYN001'")
+        original = self.snapshot()
+        for action in (c.jobs, c.export_csv):
+            with self.subTest(read=action), self.assertRaisesRegex(ValueError, 'Unvollständige Stelle'):
+                action(self.db)
+            self.assertEqual(self.snapshot(), original)
+        for action in (c.csv_import_preview, c.import_csv):
+            with self.subTest(action=action), self.assertRaisesRegex(ValueError, 'Unvollständige Stelle'):
+                action(self.db, self.data)
+            self.assertEqual(self.snapshot(), original)
+            self.assertFalse((self.root / 'backups').exists())
+
     def test_default_noninteractive_conflict_previews_and_aborts_entire_batch(self):
         before = self.path.read_bytes()
         result = self.cli()
@@ -83,6 +97,28 @@ class CSVGuardTests(unittest.TestCase):
         self.assertEqual((report['added'], report['updated'], report['skipped']), (1, 0, 1))
         self.assertEqual(c.jobs(self.db)[1], original)
 
+    def test_mixed_batch_counts_match_records_and_audit(self):
+        c.import_csv(self.db, csv_bytes([row('SAME'), row('ABSENT')]))
+        before = {job['id']: job for job in c.jobs(self.db)}
+        data = csv_bytes([row('SAME', notes='Ignore a personal difference'),
+                          row('NEW'), row(title='Updated', notes='Keep the existing note')])
+        token = c.csv_import_preview(self.db, data)['preview_token']
+        result = c.import_csv(self.db, data, accept_preview=token)
+        after = {job['id']: job for job in c.jobs(self.db)}
+        for rid in ('SAME', 'ABSENT'):
+            self.assertEqual(after[rid], before[rid])
+        self.assertEqual(after['NEW']['research_version'], 1)
+        self.assertEqual(after['SYN001']['research_version'], 2)
+        self.assertEqual(after['SYN001']['research']['title'], 'Updated')
+        self.assertEqual(after['SYN001']['personal'], before['SYN001']['personal'])
+        audit = json.loads(self.db.execute(
+            "SELECT detail FROM audit WHERE action='csv_import' ORDER BY id DESC LIMIT 1").fetchone()[0])
+        for key, count in dict(rows=3, added=1, updated=1, unchanged=1).items():
+            self.assertEqual(result[key], count)
+            self.assertEqual(audit[key], count)
+        self.assertEqual(audit['skipped'], 0)
+        self.assertEqual(audit['accepted_preview'], token)
+
     def test_noop_personal_only_change_needs_no_decision_or_write(self):
         self.input.write_bytes(csv_bytes([row(checked_on='2026-11-17', evidence='New manual evidence',
                                              notes='Do not replace', priority='Do not replace')]))
@@ -92,6 +128,11 @@ class CSVGuardTests(unittest.TestCase):
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o640)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), {'rows':1,'added':0,'updated':0,'unchanged':1})
+        self.assertIn(b'Betroffene Zeilen: 1', result.stderr)
+        preview = self.cli('--preview')
+        self.assertEqual(json.loads(preview.stdout)['ignored_personal_rows'], 1)
+        self.assertNotIn(b'Do not replace', preview.stdout + preview.stderr)
+        self.assertNotIn(b'Private synthetic note', preview.stdout + preview.stderr)
         self.assertEqual(self.path.read_bytes(), before)
         self.assertFalse((self.root / 'backups').exists())
 

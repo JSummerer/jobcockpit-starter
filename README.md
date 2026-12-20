@@ -1,58 +1,58 @@
 # Jobcockpit
 
-Jobcockpit ist eine lokale Stellenverwaltung für eine Person. Du sammelst Stellen, prüfst Recherchevorschläge und hältst Notizen, Anschreiben und nächste Schritte fest. Beim ersten Start wird eine leere SQLite-Datenbank angelegt. Die Oberfläche startet auf Deutsch. Über **Deutsch / English** in der Navigation wechselst du die Sprache. Auf dem Smartphone öffnest du dafür **Menü**. Der Browser merkt sich deine Wahl. Der Planungskalender verwendet die Zeitzone Europe/Berlin.
+Welche Stellen kommen infrage? Wo steht noch eine Antwort aus? In Jobcockpit sammelst du Stellenanzeigen, vergleichst Arbeitsbedingungen und schreibst an deinen Bewerbungen. Unter **Heute** siehst du, was als Nächstes ansteht.
 
-## Quick start in English
+Die App läuft im Browser auf deinem eigenen Rechner. Sie startet auf Deutsch, braucht kein Konto und verschickt keine Bewerbungen.
 
-Jobcockpit runs on your own computer. Start Docker, open a terminal in the folder containing `compose.yaml` and run `docker compose up -d --build`. [Open Jobcockpit](http://127.0.0.1:18766/).
+**Du nutzt Jobcockpit schon?** [So aktualisierst du die App und behältst deine Sammlung.](DOCKER.md#jobcockpit-aktualisieren)
 
-Choose **English** in the sidebar, or open **Menü** on a narrow screen. Under **Today**, choose **Add your first job**. Enter a company and job title, then save. Switching languages keeps your current form and your own text. Your browser remembers the language for this installation.
+## Was du brauchst
 
-To update an existing Git clone, run `git pull --ff-only` and then `docker compose up -d --build` in the same project directory. Keep using the same Compose project and volume to reopen your saved jobs.
+- Einen eigenen Rechner mit Windows, macOS oder Linux und einen aktuellen Browser.
+- [Docker Desktop mit Docker Compose](https://docs.docker.com/compose/install/). Installiere und starte es. Warte, bis Docker läuft. Unter Linux geht auch Docker Engine mit dem Compose-Plugin.
+- Internet für den Download und den ersten Start. Danach kannst du deine Stellen offline bearbeiten.
 
-## Mit Docker starten
+Du brauchst keine Programmierkenntnisse. Die Befehle unten kannst du kopieren. Falls du schon Python ab 3.11 nutzt, gibt es auch einen [Start ohne Docker](docs/handbuch.de.md#eigene-stellen-behalten).
 
-Voraussetzung ist Docker mit Docker Compose. Führe im geklonten Projektordner diesen Befehl aus.
+## Zum ersten Mal starten
 
-```sh
-docker compose up -d --build
-```
+1. [Jobcockpit als ZIP herunterladen](https://github.com/JSummerer/jobcockpit-starter/archive/refs/heads/main.zip) und entpacken. Öffne den Ordner, in dem die Datei `compose.yaml` liegt. Behalte diesen Ordner für spätere Starts.
+2. Öffne dort ein **Terminal**. Das ist das Fenster, in das du den Befehl einfügst.
+   - **Windows** · Klicke oben im Explorer in die Adresszeile, tippe `powershell` und drücke die Eingabetaste.
+   - **Mac** · Öffne die App „Terminal“. Tippe `cd` und ein Leerzeichen, ziehe den entpackten Ordner ins Fenster und drücke die Eingabetaste.
+   - **Linux** · Klicke im Ordner mit der rechten Maustaste auf eine freie Stelle und wähle „Im Terminal öffnen“.
+3. Kopiere diese Zeile ins Terminal und drücke die Eingabetaste. Beim ersten Mal lädt Docker die benötigten Dateien.
 
-Öffne [Jobcockpit auf diesem Computer](http://127.0.0.1:18766/). Wähle in **Heute** die Aktion **Erste Stelle erfassen**. Für den ersten Eintrag genügen Unternehmen und Stellentitel. Nach dem Speichern findest du den Eintrag unter **Stellen**.
+   ```sh
+   docker compose up -d --build
+   ```
 
-Unter **Recherche** kannst du eigene CSV- oder JSON-Vorschläge laden, prüfen und einzeln übernehmen. Die beiden herunterladbaren Beispieldateien enthalten fiktive Angaben.
+4. Sobald du wieder tippen kannst, öffne [Jobcockpit auf diesem Rechner](http://127.0.0.1:18766/). Speichere die Adresse als Lesezeichen.
 
-## Beenden und weiterarbeiten
+## Deine erste Stelle
 
-Mit `docker compose stop` beendest du die App. Mit `docker compose start` öffnest du dieselbe Arbeitsumgebung wieder. Deine Einträge liegen im Docker-Volume `jobcockpit-starter_data` in der Datei `/data/cockpit.sqlite3`. Das Löschen des Volumes entfernt den gespeicherten Bestand.
+1. Wähle unter **Heute** die Schaltfläche **Erste Stelle erfassen**.
+2. Trage **Unternehmen** und **Stellentitel** ein. Diese beiden Angaben reichen aus.
+3. Optional kannst du **Meine Bewerbung** aufklappen. Möchtest du am Freitag nachfragen? Trage „Nachfragen“ als **Nächster Schritt** und Freitag als **Wiedervorlage** ein.
+4. Klicke auf **Stelle anlegen**. Du findest den Eintrag unter **Stellen**. Am gewählten Tag erinnert dich **Heute** an deinen nächsten Schritt, wenn du die App öffnest.
 
-Eine vollständige Kopie für deine Unterlagen erhältst du in **Datensicherung** über **SQLite-Sicherung herunterladen**. Bewahre diese Datei außerhalb des Projektordners auf. Die Oberfläche kann eine Sicherung zur Prüfung als separate Datenbank wiederherstellen.
+Du hast schon eine Liste? Du kannst auch [Stellen aus einer Tabelle übernehmen](docs/handbuch.de.md#aus-einer-tabelle-übernehmen).
 
-Wenn du auf demselben Docker-Host eine zweite unabhängige Sammlung brauchst, klone das Projekt in einen weiteren Ordner. Lege dort vor dem ersten Start eine Datei namens `.env` mit einem eigenen Projektnamen und einem freien Port an. So kann die Datei aussehen.
+## Beenden und wieder öffnen
 
-```dotenv
-COMPOSE_PROJECT_NAME=jobcockpit-zweite-sammlung
-JOBCOCKPIT_PORT=18767
-```
+Speichere deine Änderungen. Das Schließen des Browserfensters lässt die App weiterlaufen. Diese Befehle verwendest du im selben Ordner bei laufendem Docker.
 
-Führe die Compose-Befehle für diese Sammlung immer im zweiten Ordner aus. Sie verwendet dann ihr eigenes Volume und ist unter [Port 18767](http://127.0.0.1:18767/) erreichbar.
+| Was möchtest du tun? | Befehl |
+| --- | --- |
+| Jobcockpit beenden | `docker compose stop` |
+| Später weiterarbeiten | `docker compose start`, dann [Jobcockpit öffnen](http://127.0.0.1:18766/) |
 
-## Direkt mit Python starten
+## Deine Daten sichern
 
-Für den Betrieb ohne Docker brauchst du Python ab 3.11 mit SQLite und Zeitzonendaten für Europe/Berlin. Führe im Projektordner diesen Befehl aus.
+Wähle **Datensicherung → SQLite-Sicherung herunterladen**. Die Datei enthält auch deine gespeicherten Notizen und Anschreiben. Bewahre sie privat und außerhalb des Programmordners auf, besonders vor einem Update. Eine CSV-Datei enthält nur einen Teil deiner Daten.
 
-```sh
-python3 cockpit.py --db data/cockpit.sqlite3 serve
-```
+Docker speichert deine Sammlung getrennt vom Programm. **Lösche den Datenspeicher in Docker nicht.** Jobcockpit hat keine Anmeldung und verschlüsselt die Dateien nicht selbst. Gib die App nicht im Netzwerk frei. Wenn du eine verlinkte Anzeige öffnest, besuchst du die externe Website.
 
-Öffne [Jobcockpit auf Port 8765](http://127.0.0.1:8765/). Mit Strg+C beendest du den Server. Derselbe Befehl öffnet die vorhandene Datei wieder. Für eine andere Sammlung wählst du mit `--db` einen eigenen Dateipfad.
+Teile bei Rückfragen nur erfundene Beispiele. Auch ein Bildschirmfoto kann Namen, Notizen oder private Ordnerpfade zeigen.
 
-## Tests ausführen
-
-Die Python-Tests verwenden synthetische Daten. Für die HTTP-Tests muss der Rechner lokale Verbindungen auf freien Ports zulassen.
-
-```sh
-python3 -B -m unittest discover -s tests -p 'test_*.py'
-```
-
-Mit Node.js, Playwright und dessen Chromium-Browser führt `node tests/language_browser.cjs` die Sprachwechsel-Prüfung auf einer temporären Datenbank aus. Die App selbst benötigt diese Testwerkzeuge nicht.
+[Hilfe beim Start](DOCKER.md#wenn-der-start-nicht-klappt) · [Handbuch](docs/handbuch.de.md) · [Sicherung wiederherstellen](DOCKER.md#eine-sicherung-wiederherstellen) · [Entwicklung](docs/development.md) · [AGENTS.md](AGENTS.md)
