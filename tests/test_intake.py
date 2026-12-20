@@ -117,6 +117,75 @@ class IntakeTests(unittest.TestCase):
             c.intake_preview(self.db,requests['unchecked'])
         self.assertEqual(self.path.read_bytes(),before)
 
+    def test_json_updates_can_bind_multiple_sources_to_the_exported_content(self):
+        fingerprint = self.seed()
+        document = proposal(hours='30–35 hours')
+        entry = document['proposals'][0]
+        entry['sources'].append({'url':'https://example.org/hours','checked_at':'2025-08-03','note':'Contract'})
+        # Existing JSON stays readable and explicitly reports its limited check.
+        self.assertEqual(c.check_proposal(self.db,document)['version_only_ids'], ['SYN001'])
+        self.assertTrue(c.intake_preview(self.db,json_request(document))['rows'][0]['version_only'])
+        document['schema_version'] = 2
+        entry['base_fingerprint'] = fingerprint
+        request = json_request(document)
+        preview = c.intake_preview(self.db,request)
+        self.assertTrue(preview['ready_to_stage'])
+        self.assertFalse(preview['rows'][0]['version_only'])
+        self.assertEqual(c.check_proposal(self.db,document)['version_only_ids'], [])
+
+        other = c.connect(self.root / 'other.sqlite3')
+        self.addCleanup(other.close)
+        c.import_csv(other,csv_bytes([row(title='Different job at the same ID and version')]))
+        before = other.total_changes
+        report = c.check_proposal(other,document)
+        self.assertFalse(report['ready_to_stage'])
+        self.assertEqual(report['proposals'][0]['issues'], ['mismatched_base_fingerprint'])
+        self.assertFalse(c.intake_preview(other,request)['ready_to_stage'])
+        with self.assertRaises(c.IntakeConflict):
+            c.intake_stage(other,{**request,'preview_token':preview['preview_token']})
+        with self.assertRaisesRegex(ValueError,'base_fingerprint'):
+            c.stage(other,document)
+        self.assertEqual(other.total_changes,before)
+        self.assertEqual(c.proposals(other),[])
+
+        current = c.jobs(self.db)[0]
+        c.save_personal(self.db,current['id'],{**current['personal'],'notes':'Keep this note'},current['personal_version'])
+        self.assertEqual(c.intake_preview(self.db,request)['preview_token'],preview['preview_token'])
+        result = c.stage(self.db,document)
+        self.assertEqual(c.proposals(self.db)[0]['sources'],entry['sources'])
+        c.resolve(self.db,result['proposal_ids'][0],True)
+        saved = c.jobs(self.db)[0]
+        self.assertEqual(saved['personal']['notes'],'Keep this note')
+        self.assertEqual(saved['research']['hours'],'30–35 hours')
+        self.assertNotIn('base_fingerprint',saved['research'])
+
+    def test_json_version_two_rejects_mixed_contracts_and_missing_or_invalid_bases(self):
+        fingerprint = self.seed()
+        doc = proposal(hours='30')
+        item = doc['proposals'][0]
+        item['base_fingerprint'] = fingerprint
+        with self.assertRaises(ValueError):
+            c.stage(self.db,doc)  # v1 must never silently discard the fingerprint
+        doc['schema_version'] = 2
+        for invalid in [None,True,{},'','a'*63,'0'*64]:
+            with self.subTest(fingerprint=invalid),self.assertRaises(ValueError):
+                c.stage(self.db,{**doc,'proposals':[{**item,'base_fingerprint':invalid}]})
+        fresh = new_proposal('AGENT-NEW','https://example.org/new')['proposals'][0]
+        doc['proposals'].insert(0,fresh)
+        with self.assertRaisesRegex(ValueError,'base_fingerprint'):
+            c.stage(self.db,doc)
+        fresh['base_fingerprint'] = fingerprint
+        self.assertEqual(c.check_proposal(self.db,doc)['proposals'][0]['issues'],['unexpected_base_fingerprint'])
+        fresh['base_fingerprint'] = ''
+        item['sources'][0]['checked_at'] = '2025-8-1'
+        with self.assertRaisesRegex(ValueError,'checked_at'):
+            c.stage(self.db,doc)
+        self.assertEqual(c.proposals(self.db),[])
+        item['sources'][0]['checked_at'] = '2025-08-01'
+        request = json_request(doc)
+        token = c.intake_preview(self.db,request)['preview_token']
+        self.assertEqual(len(c.intake_stage(self.db,{**request,'preview_token':token})['proposal_ids']),2)
+
     def test_csv_snapshot_fingerprint_checks_content_and_token_checks_target(self):
         fingerprint = self.seed()
         input_row = csv_entry(title='Updated title')
@@ -163,6 +232,23 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(research['deadline_checked_on'],'2025-08-22')
         self.assertEqual(research['deadline_on'],'2025-09-15')
 
+    def test_own_downloads_are_recognized_without_echoing_or_importing_their_contents(self):
+        self.seed()
+        before = self.path.read_bytes()
+        examples = [
+            ('Rechercheauszug', json_request(c.export_research(self.db, ['SYN001']))),
+            ('Eingabekopie', json_request({'schema_version':1, 'kind':'local_editor_copy',
+                                         'fields':{'notes':'Private synthetic note'}})),
+            ('Privater Stellenexport', json_request({'schema_version':1, 'exported_at':c.now(),
+                                                   'jobs':c.jobs(self.db)})),
+            ('Private Stellentabelle', {'format':'csv', 'text':c.export_csv(self.db).decode('utf-8')}),
+        ]
+        for label,request in examples:
+            with self.subTest(label=label), self.assertRaisesRegex(ValueError, label) as rejected:
+                c.intake_preview(self.db,request)
+            self.assertNotIn('Private synthetic note', str(rejected.exception))
+        self.assertEqual(self.path.read_bytes(), before)
+
     def test_json_preview_rejects_private_fields_and_duplicate_json_keys(self):
         self.seed()
         before = self.path.read_bytes()
@@ -203,6 +289,25 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(len(c.proposals(self.db)),1)
         self.assertNotEqual(c.intake_preview(self.db,json_input)['preview_token'],token)
 
+    def test_duplicate_preview_tracks_conditions_but_not_personal_edits(self):
+        self.seed()
+        request = json_request(new_proposal('AGENT-ONE','https://example.org/job'))
+        first = c.intake_preview(self.db,request)
+        self.assertEqual(first['rows'][0]['duplicate_versions'], {'SYN001':1})
+        other = c.connect(self.path)
+        self.addCleanup(other.close)
+        current = c.jobs(other)[0]
+        c.save_personal(other,'SYN001',dict(current['personal'],notes='Private note'),current['personal_version'])
+        self.assertEqual(c.intake_preview(self.db,request)['preview_token'],first['preview_token'])
+        c.correct_research(other,'SYN001',1,{'work_model':'Mobile after six months'},'New information')
+        with self.assertRaises(c.IntakeConflict):
+            c.intake_stage(self.db,{**request,'preview_token':first['preview_token']})
+        latest = c.intake_preview(self.db,request)
+        self.assertEqual(latest['rows'][0]['duplicate_versions'], {'SYN001':2})
+        self.assertNotEqual(first['preview_token'],latest['preview_token'])
+        self.assertEqual(c.proposals(self.db),[])
+        self.assertEqual(c.jobs(self.db)[0]['personal']['notes'],'Private note')
+
     def test_duplicate_warnings_cover_accepted_pending_and_batch(self):
         self.seed()
         document = new_proposal('AGENT-ONE','https://example.org/job')
@@ -211,7 +316,9 @@ class IntakeTests(unittest.TestCase):
         first = c.intake_preview(self.db,request)
         self.assertTrue(first['ready_to_stage'])
         self.assertEqual(first['rows'][0]['duplicate_ids'],['SYN001'])
+        self.assertIn('gleicher Anzeigenlink',first['rows'][0]['duplicate_reasons']['SYN001'])
         self.assertEqual(first['rows'][0]['batch_duplicate_ids'],['AGENT-TWO'])
+        self.assertEqual(first['rows'][0]['batch_duplicate_reasons']['AGENT-TWO'],['gleicher Arbeitgeber und Titel'])
         self.assertEqual(first['rows'][0]['pending_duplicate_ids'],[])
         other = c.connect(self.path)
         self.addCleanup(other.close)
@@ -221,6 +328,7 @@ class IntakeTests(unittest.TestCase):
         latest = c.intake_preview(self.db,request)
         self.assertTrue(latest['ready_to_stage'])
         self.assertEqual(latest['rows'][0]['pending_duplicate_ids'],['AGENT-OTHER'])
+        self.assertIn('gleicher Anzeigenlink', latest['rows'][0]['pending_duplicate_reasons']['AGENT-OTHER'])
         c.intake_stage(self.db,{**request,'preview_token':latest['preview_token']})
         self.assertEqual([j['id'] for j in c.jobs(self.db)],['SYN001'])
         self.assertFalse(c.intake_preview(self.db,request)['ready_to_stage'])
@@ -239,7 +347,7 @@ class IntakeTests(unittest.TestCase):
         preview = c.intake_preview(self.db,json_request(valid))
         self.assertTrue(preview['ready_to_stage'])
         pid = c.stage(self.db,valid)['proposal_ids'][0]
-        with patch('cockpit.today_berlin',return_value=c.date(2020,1,1)):
+        with patch('cockpit.calendar_today',return_value=c.date(2020,1,1)):
             c.resolve(self.db,pid,True)
         research = c.jobs(self.db)[0]['research']
         self.assertEqual(research['checked_on'],'2026-11-15')
@@ -332,6 +440,6 @@ class IntakeTests(unittest.TestCase):
         document = proposal()
         document['proposals'][0]['sources'][0]['checked_at'] = '2025-8-2'
         pid = c.stage(self.db,document)['proposal_ids'][0]
-        with patch('cockpit.today_berlin',return_value=c.date(2020,1,1)):
+        with patch('cockpit.calendar_today',return_value=c.date(2020,1,1)):
             self.assertIsNone(c.proposals(self.db)[0]['review_block_reason'])
             self.assertEqual(c.resolve(self.db,pid,True),{'state':'accepted'})

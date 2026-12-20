@@ -1,17 +1,25 @@
-# Deny by default: only runtime source is sent to the builder.
+# Nur Programmdateien an den Docker-Build übergeben.
 **
 !Dockerfile
 !.dockerignore
 !cockpit.py
+!job_catalog.py
 !job_fields.py
 !proposal.example.json
 !static/
+static/**
 !static/index.html
+!static/english.js
+!static/language.js
 !static/app.js
-!static/locale.js
-!static/locale-page.js
-!static/locale-server.js
 !static/planning.js
+!static/applications.js
+!static/personal.js
+!static/writing.js
+!static/workspace.js
+!static/capture.js
+!static/research.js
+!static/collection.js
 !static/finder.js
 !static/style.css
 !static/dashboard.css

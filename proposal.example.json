@@ -1,9 +1,10 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "proposals": [
     {
       "id": "DEMO-001",
       "base_version": 0,
+      "base_fingerprint": "",
       "research": {
         "employer": "Synthetisches Beispielunternehmen",
         "title": "Beispielrolle, keine echte Stelle",

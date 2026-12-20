@@ -3,10 +3,14 @@ name: jobcockpit-starter
 services:
   app:
     build: .
+    environment:
+      JOBCOCKPIT_TIMEZONE: ${JOBCOCKPIT_TIMEZONE:-Europe/Berlin}
     command:
       - --db
       - /data/${JOBCOCKPIT_DB:-cockpit.sqlite3}
       - serve
+      - --mode
+      - "${JOBCOCKPIT_DB_MODE:-auto}"
       - --port
       - "${JOBCOCKPIT_PORT:-18766}"
       - --container-listener
