@@ -51,6 +51,8 @@
 !/tests/collection_place.cjs
 !/tests/date_fields_dom.cjs
 !/tests/diagnostics_dom.cjs
+!/tests/editing_browser.cjs
+!/tests/editing_dom.cjs
 !/tests/handoff_browser.cjs
 !/tests/international_browser.cjs
 !/tests/language_dom.cjs

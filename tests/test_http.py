@@ -1,10 +1,13 @@
 """HTTP integration on synthetic data; no writes to the user's database."""
 import json
 import base64
+import errno
 import sqlite3
 import socket
 import io
+import threading
 from http.client import HTTPResponse
+from http.server import BaseHTTPRequestHandler
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from pathlib import Path
@@ -225,6 +228,24 @@ class HTTPTests(unittest.TestCase):
                 self.assertEqual(error.exception.code, 403)
                 self.assertEqual(set(json.load(error.exception)), {'error'})
                 self.assertNotIn('Content-Disposition', error.exception.headers)
+
+    def test_spare_browser_connections_cost_no_time(self):
+        # Browsers open connections in advance and use them later or never.
+        address = ('127.0.0.1', self.port)
+        with (socket.create_connection(address, timeout=c.Handler.timeout + 3) as spare,
+              socket.create_connection(address, timeout=c.Handler.timeout + 3) as unused):
+            for _ in range(3):
+                started = time.monotonic()
+                with urllib.request.urlopen(self.base + '/api/state', timeout=c.Handler.timeout + 3) as response:
+                    self.assertEqual(response.status, 200)
+                self.assertLess(time.monotonic() - started, 1)
+            started = time.monotonic()
+            spare.sendall(f'GET / HTTP/1.0\r\nHost: 127.0.0.1:{self.port}\r\n\r\n'.encode())
+            self.assertIn(b'200', spare.recv(64))
+            self.assertLess(time.monotonic() - started, 1)
+            # An unused one is closed after the usual limit, also without new requests.
+            self.assertEqual(unused.recv(1), b'')
+            self.assertLess(time.monotonic() - started, c.Handler.timeout + 1)
 
     def test_idle_browser_connection_does_not_block_http(self):
         # A partial request reproduces a browser connection that sends no full headers.
@@ -625,6 +646,17 @@ class HTTPTests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as cm:self.request('/api/personal',{'id':rid,'personal':j['personal'],'version':3,'favorite':'yes'})
         self.assertEqual(cm.exception.code,400)
 
+    def test_plan_from_another_day_is_refused_with_the_current_one(self):
+        with self.request('/api/state') as response:job=next(j for j in json.load(response)['jobs'] if j['id'] == 'SYN001')
+        with self.request('/api/backup') as response:before=response.read()
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            self.request('/api/personal', {'id':'SYN001', 'personal':{**job['personal'], 'notes':'Erledigt am 01.01.2020'},
+                                           'version':job['personal_version'], 'plan_day':'2020-01-01'})
+        self.assertEqual(cm.exception.code, 400)
+        reply = json.load(cm.exception)
+        self.assertEqual(reply, {'error':'Der Kalendertag hat gewechselt. Bitte „Heute“ aktualisieren und den Plan erneut prüfen.', **c.calendar_state()})
+        with self.request('/api/backup') as response:self.assertEqual(response.read(), before)
+
     def test_snippet_http_save_conflict_and_state(self):
         doc={'id':None,'version':0,'title':'HTTP synthetic block','body':'Synthetic reusable text'}
         with self.request('/api/snippets',doc) as r:created=json.load(r)
@@ -664,5 +696,61 @@ class HTTPTests(unittest.TestCase):
         backup=Path(self.tmp.name)/'download.sqlite3';backup.write_bytes(raw)
         restored=Path(self.tmp.name)/'restored.sqlite3';c.restore(backup,restored)
         db=c.connect(restored);self.assertEqual(next(j for j in c.jobs(db) if j['id']=='SYN001')['personal']['notes'],'Synthetic HTTP edit');self.assertEqual(c.proposals(db)[0]['state'],'accepted');db.close()
+
+
+class ServerLoopTests(unittest.TestCase):
+    """The loop alone, with a listener that misbehaves in a planned way."""
+
+    def answer_time(self, accept):
+        class Quiet(BaseHTTPRequestHandler):
+            timeout = 5
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+            def log_message(self, *_):
+                pass
+
+        class Server(c.HTTPServer):
+            stopping = False
+
+            def get_request(self):
+                if self.stopping:
+                    raise SystemExit
+                return accept(super().get_request)
+
+        with Server(('127.0.0.1', 0), Quiet) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            started = time.monotonic()
+            with urllib.request.urlopen(f'http://127.0.0.1:{server.server_port}/', timeout=3) as response:
+                self.assertEqual(response.status, 200)
+            elapsed = time.monotonic() - started
+            server.stopping = True
+            with socket.create_connection(server.server_address):
+                worker.join(3)
+            self.assertFalse(worker.is_alive())
+            return elapsed
+
+    def test_a_connection_that_has_already_gone_does_not_block_the_server(self):
+        def accept(take):
+            first = take()
+            with self.assertRaises(BlockingIOError):
+                take()
+            return first
+        self.assertLess(self.answer_time(accept), 1)
+
+    def test_a_refused_connection_is_not_retried_in_a_busy_loop(self):
+        attempts = []
+
+        def accept(take):
+            attempts.append(time.monotonic())
+            if attempts[-1] - attempts[0] < .4:
+                raise OSError(errno.EMFILE, 'Too many open files')
+            return take()
+        self.assertGreaterEqual(self.answer_time(accept), .4)
+        self.assertLess(len(attempts), 20)
 
 if __name__=='__main__':unittest.main()

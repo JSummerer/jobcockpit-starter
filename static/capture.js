@@ -32,7 +32,7 @@ function suggestedField(header){
 // Spreadsheet clipboard text is tab-delimited. Quoted cells may span lines,
 // contain tabs and escape a quote with "". Never split a note into jobs.
 function parseTable(input,hasHeader=true){
- if(input.length>2000000)throw Error(t('Zu viel Text. Kopiere bis zu 2 Millionen Zeichen auf einmal.'));
+ if(!language.withinTextLimit(input,2000000))throw Error(t('Zu viel Text. Kopiere bis zu 2 Millionen Zeichen auf einmal.'));
  if(input.includes('\0'))throw Error(t('Die Tabelle enthält ein ungültiges Zeichen.'));
  const source=input.replace(/^\uFEFF/,'').replace(/\r\n?/g,'\n');
  const records=[],numbers=[];
@@ -162,7 +162,7 @@ function bindPicker({get,labels,open,ready}){
   syncDateOrder();step(true);
  }
  function close(){
-  table=null;previous=null;columns.replaceChildren();source.value='';header.checked=true;
+  table=null;previous=null;columns.replaceChildren();root.CockpitWriting.setText(source,'');header.checked=true;
   get('table-date-preview').textContent='';dialog.close();
  }
  function cancel(){

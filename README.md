@@ -36,11 +36,11 @@ Du brauchst keine Programmierkenntnisse. Die Befehle unten kannst du kopieren. F
 3. Optional kannst du **Meine Bewerbung** aufklappen. Möchtest du am Freitag nachfragen? Trage „Nachfragen“ als **Nächster Schritt** und Freitag als **Wiedervorlage** ein.
 4. Klicke auf **Stelle anlegen**. Du findest den Eintrag unter **Stellen**. Am gewählten Tag erinnert dich **Heute** an deinen nächsten Schritt, wenn du die App öffnest.
 
-Du hast schon eine Liste? Du kannst auch [Stellen aus einer Tabelle übernehmen](docs/handbuch.de.md#aus-einer-tabelle-übernehmen).
+Du hast schon eine Liste? Du kannst auch [Stellen aus einer Tabelle übernehmen](docs/handbuch.de.md#aus-einer-tabelle-übernehmen). Für die nächste Bewerbung kannst du [ein früheres Anschreiben als Vorlage verwenden](docs/handbuch.de.md#schreiben-und-speichern).
 
 ## Beenden und wieder öffnen
 
-Speichere deine Änderungen. Das Schließen des Browserfensters lässt die App weiterlaufen. Diese Befehle verwendest du im selben Ordner bei laufendem Docker.
+Speichere deine Änderungen vor dem Schließen. Nach einer Unterbrechung kann der Browser [offene Texte wiederherstellen](docs/handbuch.de.md#wenn-eine-speicherung-unklar-ist). Das Schließen des Browserfensters lässt die App weiterlaufen. Diese Befehle verwendest du im selben Ordner bei laufendem Docker.
 
 | Was möchtest du tun? | Befehl |
 | --- | --- |

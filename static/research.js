@@ -49,15 +49,21 @@ const changeOrder=['work_model','hours','location','employment','salary','deadli
  'deadline_note','deadline_source_url','deadline_checked_on','checked_on','match_url','metadata_url','sources_url'];
 // A source, its date and its wording describe a single deadline. A field-wise
 // merge here could accidentally cite the wrong evidence for a new date.
-function correctionEdits(before,local,stored,fields,confirmed=false){
+// After an unclear save, going back to the old value is an edit as well. The
+// submitted value may be stored even if another correction followed it.
+// `submitted` recognises edits made after an unclear or refused save.
+// Only with `maybeOurs` can it also explain what is stored now.
+function correctionEdits(before,local,stored,fields,confirmed=false,submitted=null,maybeOurs=true){
  const patch={},conflicts=[],mine={},theirs={};
  const units=fields.filter(key=>!deadlineFields.includes(key)).map(key=>[key,[key]]);
  units.push(['deadline',deadlineFields]);
  const pick=(data,keys)=>Object.fromEntries(keys.map(key=>[key,data[key]??'']));
  for(const [name,keys] of units){
   const different=(a,b)=>keys.some(key=>(a[key]??'')!==(b[key]??''));
-  if(!different(local,before)||!different(local,stored))continue;
-  if(!confirmed&&different(stored,before)){
+  const undone=submitted&&different(submitted,local);
+  if(!different(local,before)&&!undone||!different(local,stored))continue;
+  const own=maybeOurs&&submitted&&!different(stored,submitted);
+  if(!confirmed&&!own&&different(stored,before)){
    conflicts.push(name);mine[name]=pick(local,keys);theirs[name]=pick(stored,keys);
   }else Object.assign(patch,pick(local,keys));
  }
@@ -172,7 +178,8 @@ function views({el,safeLink,labels,selectionOf,selectionLabels}){
  function value(key,text,empty=t('Keine Angabe')){
   if(!text?.trim())return el('span',empty,'muted');
   if(key==='url'||key.endsWith('_url'))return safeLink(text,text);
-  const contents=el('span',text,'research-wording');
+  const date=key.endsWith('_on')&&planning.isoDate(text);
+  const contents=el('span',date?language.day(date):text,'research-wording');
   const correction=key==='evidence'&&text.match(/^(?:Manuelle Korrektur am|Manual correction on) (\d{4}-\d{2}-\d{2}): ([a-z_, ]+)\./);
   if(!correction&&text.length<290&&text.split('\n').length<6)return contents;
   const more=el('details',undefined,'research-long');

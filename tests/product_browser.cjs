@@ -917,6 +917,7 @@ async function snippetReturn({page,report,read,snap,base}){
   await dialog.waitFor();
   assert.equal(await dialog.locator('fieldset').count(),1);
   assert.match(await dialog.innerText(),/Fragen und Risiken/);
+  assert.equal(await dialog.locator('label').filter({hasText:'Beides behalten'}).count(),1);
   await snap('conflict');
   await page.keyboard.press('Escape');
   await notice.filter({hasText:'Abgleich abgebrochen'}).waitFor();
@@ -1169,7 +1170,7 @@ async function writingReturn({page,report,read,snap,base}){
   await find('dialog.edit-conflicts[open]').waitFor();
   assert.match(await find('dialog.edit-conflicts').innerText(),/Neuere bestätigte Version/);
   await snap('confirmed-conflict');
-  await find('dialog.edit-conflicts input').last().check();
+  await find('dialog.edit-conflicts label').filter({hasText:'Gespeichert · Version'}).click();
   await click('dialog.edit-conflicts .primary');
   await letter.waitFor();
   assert.equal(await letter.inputValue(),'Neuere bestätigte Version');
@@ -1886,6 +1887,7 @@ async function overnight({page,read,snap,advance,report}){
   advance('2026-12-16');
   await find('#finish-confirm').press('Enter');
   await feedback.filter({hasText:'Kalendertag hat gewechselt'}).waitFor();
+  assert.equal(await feedback.getByRole('button',{name:'Erneut versuchen'}).count(),0,'Yesterday’s note cannot be sent again');
   assert.equal(writes[0].plan_day,'2026-12-15');
   assert.deepEqual((await read()).jobs,initial.jobs);
   await snap('no-old-note');
@@ -2036,9 +2038,11 @@ async function main() {
     applications:['busy',require('./applications_browser.cjs')],
     handoff:['quiet',require('./handoff_browser.cjs')],
     history:['busy',require('./writing_browser.cjs')],
+    editing:['busy',require('./editing_browser.cjs')],
     repeated:['empty',require('./table_browser.cjs').repeatedClick],
     slow:['empty',require('./table_browser.cjs').slowRead],
     confirmed:['empty',require('./table_browser.cjs').correctionRead],
+    leftover:['empty',require('./table_browser.cjs').changedRow],
     agenda:['busy',agenda],lead:['empty',lead],stale:['empty',args=>lead(args,true)],
     continuity:['busy',continuity],capture:['empty',captureFailures],writing:['busy',writingReturn],
     snippets:['empty',snippetReturn],screening:['busy',screening],correction:['busy',correctionReturn],

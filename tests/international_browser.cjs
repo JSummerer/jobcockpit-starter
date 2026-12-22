@@ -255,7 +255,7 @@ async function deadlines({page,base,snap,read,nav}){
   await request('/api/personal',{id,version:job.personal_version,personal:{...job.personal,notes:'New note from another tab.'},
     cover_letter_draft:job.cover_letter_draft});
   await reminder.press('ControlOrMeta+s');
-  await feedback.filter({hasText:'Check saved data before saving'}).waitFor();
+  await feedback.filter({hasText:'changed elsewhere in the meantime. Check saved data first'}).waitFor();
   assert.doesNotMatch(await feedback.innerText(),/Zwischenzeitlich/);
   await snap('conflict');
   await find('#detail-panel-application .personal-action-buttons button').filter({hasText:'Check saved data'}).click();

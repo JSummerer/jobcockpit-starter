@@ -34,6 +34,8 @@ document.addEventListener('click',event=>{
  if(event.target.closest?.('[data-detail-tab],[data-selection-action]'))clearTransientMessage();
 },true);
 function revealInView(node,{block='nearest'}={}){
+ // The middle of a long letter is no place to start. Show its beginning.
+ if(block==='center'&&node?.getBoundingClientRect().height>window.innerHeight/2)block='start';
  node?.scrollIntoView?.({block,inline:'nearest',behavior:'instant'});
 }
 function restoreDocumentScroll(top){
@@ -64,28 +66,56 @@ function downloadBlob(blob,filename){
   setTimeout(()=>URL.revokeObjectURL(url),1000);
  }
 }
+function lockControls(root){
+ busy=true;
+ // A download that is still running releases its own button.
+ const controls=[...root.querySelectorAll('input,textarea,select,button')].map(control=>[control,control.disabled&&control.ariaBusy!=='true']);
+ for(const [control] of controls)control.disabled=true;
+ return ()=>{
+  busy=false;
+  for(const [control,disabled] of controls)control.disabled=disabled||control.ariaBusy==='true';
+ };
+}
+// Locked fields lose the cursor. After a save it returns to where it was.
+function returnFocus(field){if(document.activeElement===document.body&&field?.isConnected)field.focus({preventScroll:true});}
+function showStatus(node,text='',kind=''){node.textContent=text;node.dataset.kind=kind;}
 async function downloadWorkspaceFile(button,path,mime,filename){
- button.disabled=true;
+ button.disabled=true;button.ariaBusy='true';
  try{
   downloadBlob(await workspace.download(path,mime),filename);
  }catch(error){
   const fallback=t('Datei konnte nicht heruntergeladen werden. Prüfe, ob der lokale Server noch läuft.');
   message(error instanceof TypeError?fallback:error.message||fallback);
- }finally{button.disabled=false;}
+ }finally{button.disabled=false;button.ariaBusy=null;}
 }
 $('backup-download').addEventListener('click',event=>downloadWorkspaceFile(event.currentTarget,
  '/api/backup','application/octet-stream','cockpit-backup.sqlite3'));
 $('csv-download').addEventListener('click',event=>downloadWorkspaceFile(event.currentTarget,
  '/api/export.csv','text/csv','jobs-export.csv'));
+// Text given up on the way out can be fetched back once its editor has closed. It
+// stays in memory only and is gone when the view changes after that. Until the
+// editor has closed the text is only leaving, and an older offer stays.
+let givenUp=null,leaving=null;
+function forgetGivenUp(){givenUp?.item.remove();givenUp=null;}
 function mayLeave(){
  if(!dirty)return true;
  if(tableQueue)return window.confirm(t('Eingaben für diese Stelle und die übrigen Tabellenzeilen verwerfen? Bereits gespeicherte Stellen bleiben erhalten.'));
- return window.confirm(t('Ungespeicherte Änderungen verwerfen?'));
+ if(!window.confirm(t('Ungespeicherte Änderungen verwerfen?')))return false;
+ leaving=openInput();
+ // The copy goes when the editor has really gone. The next view may not open.
+ scheduleOpenCopy();
+ // Often it has gone by now. An offer that came later would move the page.
+ setTimeout(()=>{if(!busy&&!dirty)keepOpenCopy();});
+ return true;
 }
 function personalConflictContext(job){
  return {caption:[job.research.title,job.research.employer].filter(Boolean).join(' · '),version:job.personal_version};
 }
-async function load(todayReturn){installState(await api('/api/state'),todayReturn);}
+async function load(todayReturn){
+ try{installState(await api('/api/state'),todayReturn);}
+ // Without a fresh state every view stays as it is, and so does its editor.
+ catch(error){leaving=null;throw error;}
+}
 async function reloadAfterWrite(jobId,resolution){
  installState(await api('/api/state'),undefined,{requiredJob:jobId,resolution});
 }
@@ -100,8 +130,11 @@ function installState(snapshot,todayReturn,options={}){
  const {partial}=options;
  if(!partial)workspace.accepted();
  state=snapshot;
+ if(!partial)rememberServerDay(state.calendar_today);
  const hasRecommendations=state.jobs.some(job=>job.recommendation);
  document.querySelector('[data-quick-filter="recommended"]').hidden=!hasRecommendations;
+ // Its button is gone, so the filter must not keep hiding every job.
+ if(!hasRecommendations&&$('recommendation-filter').value)setListFacetValue('recommendation-filter','');
  const {label,ids}=snapshot.review_list||{};
  reviewList=typeof label==='string'&&label.trim()&&Array.isArray(ids)&&ids.every(id=>typeof id==='string')
   ? {label,ids:new Set(ids)} : null;
@@ -114,7 +147,9 @@ $('last-inventory-import').textContent=latest
  : t('Bisher kein administrativer CSV-Bestandsimport.');
  const form=$('detail').querySelector('.detail-personal');
  if(form)personalEditors.get(form)?.syncResearch(state.jobs.find(job=>job.id===form.dataset.editorJob));
- renderInterruptions();renderList();renderProposals();renderToday(todayReturn);renderSnippetList();renderOverview();
+ // Only a complete, fresh state can tell which interrupted entry is saved.
+ if(!partial)renderInterruptions();
+ renderList();renderProposals();renderToday(todayReturn);renderSnippetList();renderOverview();
 }
 function searchFields(job){
  const research=Object.entries(job.research).map(([key,value])=>({label:t('Recherche · ')+(labels[key]||key),text:String(value??''),key}));
@@ -189,6 +224,21 @@ let renderedListFacets=new Map();
 function collectionCalendarDay(){
  const today=state.calendar_today;
  return CockpitPlanning.isoDate(today)===today?today:null;
+}
+// A page can stay open overnight. Count on from the day the server gave, so a
+// dated line appears at once.
+let serverDay=null,serverDayReadOn='';
+const clockDay=()=>new Intl.DateTimeFormat('en-CA',{timeZone:language.timeZone}).format(new Date());
+function rememberServerDay(day){
+ // A comparison left open overnight can install yesterday's snapshot today.
+ if(serverDay&&day<currentDay())return;
+ serverDay=CockpitPlanning.isoDate(day)===day?day:null;
+ serverDayReadOn=clockDay();
+}
+function currentDay(){
+ if(!serverDay)return null;
+ const passed=Date.parse(clockDay())-Date.parse(serverDayReadOn);
+ return new Date(Date.parse(serverDay)+passed).toISOString().slice(0,10);
 }
 function isReviewRoute(hash){return hash.startsWith(collectionHash+'/');}
 function activeReviewList(){return reviewRoute===reviewListHash?reviewList:null;}
@@ -318,6 +368,7 @@ function mountFacetPicker(facet){
   search.setAttribute('aria-label',facet.search.replace(' …',''));
   search.addEventListener('input',()=>{picker.page=0;renderFacetOptions(picker);});
   search.addEventListener('keydown',event=>{
+   if(event.isComposing)return;
    if(event.key==='ArrowDown'&&options.firstElementChild){event.preventDefault();options.firstElementChild.focus();}
    if(event.key==='Enter'&&options.childElementCount===1){event.preventDefault();options.firstElementChild.click();}
   });
@@ -1153,9 +1204,13 @@ function jobChoice(job,q){
   if(busy||!button.isConnected||$('jobs-view').hidden||comparisonOpen)return;
   rememberCollectionScroll();
   rememberListPlace(job.id);
+  // Words found in a note open the notes. A recommendation stands there, too.
+  const inNote=['notes','recommendation'].includes(why?.key);
+  if(inNote&&selected===job.id)$('detail').querySelector('form')?.dispatchEvent(new CustomEvent('detailtask',{detail:'notes'}));
   if(selected!==job.id||!resumeMountedEditor(job.id)){
    if(!mayLeave())return;
    detailOrigin=null;selected=job.id;dirty=false;
+   if(inNote){detailTaskJobId=job.id;activeDetailTask='notes';}
    for(const other of $('job-list').querySelectorAll('.job'))other.setAttribute('aria-current',String(other===button));
    renderDetail();revealDetail();updateSelectionNote(currentJobList().jobs);
   }
@@ -1267,7 +1322,9 @@ function rememberListPlace(preferred,{reload=false,decision=false}={}){
 function savedListPlace(reload=false){
  const place=CockpitCollection.read(storageScope(),{reload});
  if(place?.sort==='rank')place.sort='id';
- return CockpitCollection.valid(place,listFacets,sortLabels,reviewList)?place:null;
+ if(!CockpitCollection.valid(place,listFacets,sortLabels,reviewList))return null;
+ if(!state.jobs.some(job=>job.recommendation))place.filters=place.filters.filter(([id])=>id!=='recommendation-filter');
+ return place;
 }
 function focusListPlace(place,filtered){
  const index=CockpitCollection.locate(place,filtered);
@@ -1566,6 +1623,7 @@ const correctionGroups = [
  [t('Bewerbungsfrist laut Quelle'),deadlineFields]
 ];
 const correctionFields=correctionGroups.flatMap(([,keys])=>keys);
+let openCorrection=null;
 function renderCorrection(job,recovered=null,capture=null){
  const fromSources=!capture&&detailTaskJobId===job.id&&activeDetailTask==='sources';
  const area=capture?.dialog||$('detail'),form=el('form',undefined,'personal'),grid=el('div',undefined,'form-grid');
@@ -1623,12 +1681,34 @@ function renderCorrection(job,recovered=null,capture=null){
  },true);
  const warning=el('div'),status=el('p','','muted'),actions=el('div',undefined,'form-actions'),save=el('button',t('Korrektur lokal speichern'),'primary'),cancel=el('button',t('Abbrechen / Stand neu laden'));
  function correctionValues(){
-  const fields=Object.fromEntries(new FormData(form));
+  // FormData would leave out every field that is locked during a save.
+  const fields=Object.fromEntries([...form.elements].filter(({name,type,checked})=>name&&(type!=='checkbox'||checked)).map(({name,value})=>[name,value]));
   // Browsers normalize line endings. Preserve the original text of every untouched control.
   for(const [key,shown] of initialValues)if(fields[key]===shown)fields[key]=job.research[key]||'';
   return fields;
  }
  const unfinished=()=>[...form.querySelectorAll('input[type=date]')].filter(input=>input.validity.badInput);
+ // What was last sent and still has to be compared with the saved version.
+ let sent=null,noticeBeforeDate=null;
+ // The details of a source check stay until it is selected again. An address is
+ // passed on only for such a check, and then even an emptied one counts.
+ const keepsCheck=recovered?.url!==undefined;
+ function read(){
+  const values=correctionValues(),partial=unfinished().map(input=>input.name);
+  const checking=keepsCheck||!!values.record_review;
+  const inForm=(all,key)=>key.startsWith('review_')&&!checking?'':all[key]??'';
+  const fields=[...correctionFields,'reason','record_review','review_source_url','review_checked_on'].map(key=>{
+   const before=correctionFields.includes(key)?job.research[key]||'':'',submitted=sent?inForm(sent.fields,key):undefined;
+   return {key,before,value:partial.includes(key)?submitted??before:inForm(values,key),...(sent?{submitted}:{})};
+  });
+  const changed=({before,value,submitted=before})=>value!==before||submitted!==before;
+  // A deadline and its evidence belong together, here as in the comparison.
+  const deadline=fields.some(field=>deadlineFields.includes(field.key)&&changed(field));
+  return {id:job.id,version:job.research_version,attempt:sent?.id,refused:sent?.refused,partial:partial.length>0,
+   fields:fields.filter(field=>changed(field)||deadline&&deadlineFields.includes(field.key)||checking&&field.key.startsWith('review_'))};
+ }
+ // The capture form keeps its own copy, and this editor only its differences.
+ if(!capture)openCorrection={form,read};
  const copy=editorCopyButton('correction',()=>confirmedCopy||copyWithDates(
   {job_id:job.id,research_version:job.research_version,fields:correctionValues()},unfinished().map(input=>input.name)));
  save.type='submit';cancel.type='button';status.id='correction-save-status';status.setAttribute('role','status');status.setAttribute('aria-live','polite');
@@ -1655,6 +1735,12 @@ function renderCorrection(job,recovered=null,capture=null){
   dirty=true;
   const notice=el('p',recovered.notice,'research-refreshed');
   notice.tabIndex=-1;heading.append(notice);
+  if(recovered.unclear){
+   const {id,refused,fields}=recovered.unclear;
+   pending={id,refused,fields:{...correctionValues(),...fields}};
+   if(fields)sent=pending;
+   syncActions();
+  }
   heading.tabIndex=-1;focusFinderTarget(heading,{block:'start'});
  }else if(fromSources){
   const {review_checked_on:day,review_source_url:source}=form.elements;
@@ -1663,8 +1749,9 @@ function renderCorrection(job,recovered=null,capture=null){
  form.addEventListener('input',()=>{
   if(completed||busy)return;
   if(capture)capture.edited=true;
-  dirty=true;confirmed=[];warning.replaceChildren();save.textContent=t('Korrektur lokal speichern');
-  if(!pending)status.textContent=t('Ungespeicherte Korrektur');
+  dirty=true;scheduleOpenCopy();confirmed=[];warning.replaceChildren();save.textContent=t('Korrektur lokal speichern');
+  if(!pending)showStatus(status,t('Ungespeicherte Korrektur'));
+  else if(noticeBeforeDate&&!unfinished().length){showStatus(status,...noticeBeforeDate);noticeBeforeDate=null;}
  });
  function returnToJobFacts(){
   if(capture){capture.finish(job.id);return;}
@@ -1694,9 +1781,10 @@ function renderCorrection(job,recovered=null,capture=null){
    await reloadJob();
    message(t('Stellenstand neu geladen. Keine weiteren Änderungen gespeichert.'),'status');
   }catch(error){
-   status.textContent=(completed?confirmedReloadFailure:t('Neu laden fehlgeschlagen. Eingaben bleiben erhalten.'))+' '+error.message;
+   showStatus(status,(completed?confirmedReloadFailure:t('Neu laden fehlgeschlagen. Eingaben bleiben erhalten.'))+' '+error.message,'error');
   }finally{
    busy=false;controls.forEach(([field,disabled])=>{field.disabled=disabled;});
+   keepOpenCopy();
    if(completed&&form.isConnected)cancel.focus({preventScroll:true});
   }
  });
@@ -1705,9 +1793,11 @@ function renderCorrection(job,recovered=null,capture=null){
   const [partial]=unfinished();
   if(partial){
    if(reviewFields.contains(partial))reviewFields.hidden=false;
-   status.textContent=t('Bitte angefangene Datumsangaben vervollständigen oder leeren.');
+   noticeBeforeDate??=[status.textContent,status.dataset.kind];
+   showStatus(status,t('Bitte angefangene Datumsangaben vervollständigen oder leeren.'),'error');
    focusFinderTarget(partial);partial.reportValidity();return;
   }
+  noticeBeforeDate=null;
   const local=correctionValues(),original=pending.fields;
   const controls=[...form.querySelectorAll('input,textarea,button')].map(field=>[field,field.disabled]);
   busy=true;controls.forEach(([field])=>{field.disabled=true;});
@@ -1720,11 +1810,11 @@ function renderCorrection(job,recovered=null,capture=null){
    if(fresh.research_version===job.research_version){
     if(correctionFields.some(key=>(fresh.research[key]||'')!==(job.research[key]||'')))
      throw Error(t('Die Daten haben sich ohne neue Version geändert.'));
-    installState(snapshot);pending=null;confirmed=[];warning.replaceChildren();
-    status.textContent=t('Rechercheversion unverändert. Deine Eingaben sind noch nicht gespeichert.');
+    installState(snapshot);pending=sent=null;confirmed=[];warning.replaceChildren();
+    showStatus(status,t('Rechercheversion unverändert. Deine Eingaben sind noch nicht gespeichert.'));
     return;
    }
-   const applied=fresh.research_version===job.research_version+1&&fresh.last_correction_id===pending.id;
+   const applied=!pending.refused&&fresh.research_version===job.research_version+1&&fresh.last_correction_id===pending.id;
    const unchanged=Object.keys({...local,...original}).every(key=>local[key]===original[key]);
    if(applied&&unchanged){
     installState(snapshot);dirty=false;returnToJobFacts();
@@ -1732,7 +1822,10 @@ function renderCorrection(job,recovered=null,capture=null){
     return;
    }
    const before=applied?original:job.research;
-   const edits=CockpitResearch.correctionEdits(before,local,fresh.research,correctionFields,applied);
+   // Our own correction would be the next version. If that one is someone
+   // else's, only a later version can still contain ours.
+   const maybeOurs=!pending.refused&&fresh.research_version>job.research_version+1;
+   const edits=CockpitResearch.correctionEdits(before,local,fresh.research,correctionFields,applied,applied?null:original,maybeOurs);
    if(edits.conflicts.length){
     const context={caption:fresh.research.title+' · '+fresh.research.employer,version:fresh.research_version,
      display:(key,fields)=>key==='deadline'?deadlineFields.map(name=>labels[name]+' · '+(fields[name]||t('Leer'))).join('\n'):fields[key]};
@@ -1749,16 +1842,17 @@ function renderCorrection(job,recovered=null,capture=null){
     (local.record_review&&!review?t(' Eine weitere Quellenprüfung bitte ausdrücklich auswählen.'):'')+
     t(' Keine Daten erneut gesendet.');
    installState(snapshot);
-   renderCorrection(fresh,{patch:edits.patch,notice,review,url:local.review_source_url,
-    checkedOn:local.review_checked_on,reason:applied&&local.reason===original.reason?'':local.reason},capture);
+   renderCorrection(fresh,{patch:edits.patch,notice,review,
+    ...(local.record_review||keepsCheck?{url:local.review_source_url,checkedOn:local.review_checked_on}:{}),reason:applied&&local.reason===original.reason?'':local.reason},capture);
   }catch(error){
-   status.textContent=t('Stand nicht bestätigt. ')+error.message+t(' Eingaben bleiben erhalten.');
+   showStatus(status,t('Stand nicht bestätigt. ')+error.message+t(' Eingaben bleiben erhalten.'),'error');
   }finally{
    busy=false;
    if(form.isConnected){
     controls.forEach(([field,disabled])=>{field.disabled=disabled;});
     syncActions();focusFinderTarget(pending?check:save);
    }
+   keepOpenCopy();
   }
  }
  function syncActions(){
@@ -1766,15 +1860,18 @@ function renderCorrection(job,recovered=null,capture=null){
   if(capture)actions.querySelector('.capture-saved-back').hidden=!completed;
   if(!completed)cancel.textContent=capture?t('Zurück zur Erfassung'):pending?t('Verwerfen und neu laden'):t('Abbrechen / Stand neu laden');
  }
+ saveOnShortcut(form);
  form.addEventListener('submit',async event=>{
   event.preventDefault();if(busy||pending||completed)return;
   const fields=correctionValues(),patch={};for(const key of correctionFields)if(fields[key]!== (job.research[key]||''))patch[key]=fields[key];
   if(deadlineFields.some(key=>key in patch))for(const key of deadlineFields)patch[key]=fields[key];
   const recordsDeadline=deadlineFields.every(key=>key in patch&&patch[key].trim());
   const review=reviewToggle.checked?{url:fields.review_source_url,checked_on:fields.review_checked_on}:null;
-  if(!Object.keys(patch).length&&!review){status.textContent=t('Keine Stellendaten geändert.');return;}
+  if(!Object.keys(patch).length&&!review){showStatus(status,t('Keine Stellendaten geändert.'));revealInView(status);return;}
   if(!window.confirm(confirmed.length?t('Trotz Dublettenwarnung diese bestehende Stelle getrennt korrigieren? Nichts wird zusammengeführt.'):review?t('Diese Angaben und deine dokumentierte Quellenprüfung speichern? Persönliche Felder bleiben unverändert.'):recordsDeadline?t('Stellendaten und Fristbeleg speichern? Persönliche Felder bleiben unverändert; keine neue allgemeine Quellenprüfung.'):t('Diese Stellendaten manuell korrigieren? Persönliche Felder bleiben unverändert; keine neue allgemeine Quellenprüfung.')))return;
   const attemptId=newLocalId('EDIT');
+  sent={id:attemptId,fields};keepSentCopy();
+  const trigger=document.activeElement;
   busy=true;const controls=[...form.querySelectorAll('input,textarea,button')];controls.forEach(x=>x.disabled=true);
   try{
    const result=await api('/api/correct-research',{language:language.code,id:job.id,edit_id:attemptId,version:job.research_version,patch,reason:fields.reason,
@@ -1790,7 +1887,7 @@ function renderCorrection(job,recovered=null,capture=null){
    completed=true;dirty=!!capture;
    confirmedCopy={job_id:job.id,research_version:job.research_version,confirmed_research_version:result.version,fields,
     notice:t('Kopie der Eingaben beim bestätigten Speicherversuch. Kein neu gelesener Datenbankstand, kein vollständiges Backup und keine importierbare Vorschlagsdatei.')};
-   status.textContent=result.changed?t('Korrektur gespeichert.'):t('Keine Änderung nötig.');
+   showStatus(status,result.changed?t('Korrektur gespeichert.'):t('Keine Änderung nötig.'));
    try{
     await reloadJob();
     const outcome=review?t('Stellendaten und eigene Quellenprüfung gespeichert. Keine automatische Verifikation.'):
@@ -1798,8 +1895,10 @@ function renderCorrection(job,recovered=null,capture=null){
      t(' Persönliche Daten unverändert. Keine neue allgemeine Quellenprüfung.');
     message(result.changed?outcome:t('Keine Stellendaten geändert.'),'status');
    }
-   catch(error){cancel.textContent=t('Stand neu laden');cancel.setAttribute('aria-describedby',status.id);status.textContent=confirmedReloadFailure+' '+error.message;message(status.textContent);}
+   catch(error){cancel.textContent=t('Stand neu laden');cancel.setAttribute('aria-describedby',status.id);showStatus(status,confirmedReloadFailure+' '+error.message,'error');message(status.textContent);}
   }catch(error){
+   const rejected=definiteWriteRejection(error);
+   if(rejected)sent=null;
    if(error.status===409&&Array.isArray(error.details?.duplicates)&&error.details.duplicates.length){
     const matches=error.details.duplicates;
     confirmed=await verifiedMatches(matches);
@@ -1811,18 +1910,19 @@ function renderCorrection(job,recovered=null,capture=null){
      else warning.append(el('p',`${match.id} · ${match.employer} · ${match.title}`));
     }
     save.textContent=confirmed.length?t('Trotz Warnung getrennt korrigieren'):t('Erneut prüfen');
-    status.textContent=confirmed.length?t('Die Einträge bleiben getrennt. Prüfe die Unterschiede vor dem Speichern.'):
-     t('Der Vergleich ist nicht mehr aktuell. Prüfe den Bestand vor dem Speichern erneut.');
+    showStatus(status,confirmed.length?t('Die Einträge bleiben getrennt. Prüfe die Unterschiede vor dem Speichern.'):
+     t('Der Vergleich ist nicht mehr aktuell. Prüfe den Bestand vor dem Speichern erneut.'));
     warning.tabIndex=-1;focusFinderTarget(warning,{block:'start'});
    }
    else{
-    const rejected=definiteWriteRejection(error);
-    if(!rejected||error.status===409)pending={id:attemptId,fields};
-    status.textContent=!rejected?t('Speicherung nicht bestätigt. Die Korrektur kann bereits gespeichert sein. Beim Prüfen bleiben deine Eingaben erhalten.'):
-     t('Nicht korrigiert. Eingaben bleiben erhalten. ')+error.message;
+    if(!rejected||error.status===409)pending=sent={id:attemptId,fields,refused:rejected};
+    showStatus(status,!rejected?t('Speicherung nicht bestätigt. Die Korrektur kann bereits gespeichert sein. Beim Prüfen bleiben deine Eingaben erhalten.'):
+     t('Nicht korrigiert. Eingaben bleiben erhalten. ')+error.message,'error');
+    revealInView(status);
    }
-  }finally{busy=false;controls.forEach(x=>x.disabled=false);syncActions();
+  }finally{busy=false;controls.forEach(x=>x.disabled=false);syncActions();keepOpenCopy();
    if(pending)focusFinderTarget(check);
+   else if(!completed)returnFocus(trigger);
    if(completed&&form.isConnected){for(const input of form.querySelectorAll('input,textarea')){if(input.type==='checkbox')input.disabled=true;else input.readOnly=true;}cancel.focus({preventScroll:true});}
   }
  });
@@ -1843,10 +1943,12 @@ function personalText(key,caption,raw,{rows=3}={}){
  input.id='personal-'+key;label.htmlFor=input.id;input.rows=rows;
  input.value=raw;
  CockpitPersonal.limitText(input);
+ // The writing tabs bring their own, with buttons.
+ if(!['notes','cover_letter_draft'].includes(key))CockpitWriting.ownHistory(input);
  let shown=input.value,saved=raw;
  return {label,input,read:()=>input.value===shown?saved:input.value,
   confirm(value){shown=input.value;saved=value;},
-  replace(value){input.value=value;this.confirm(value);this.resetHistory?.();}};
+  replace(value,options){CockpitWriting.setText(input,value,options);this.confirm(value);}};
 }
 function personalChoice(key,raw,options,emptyLabel){
  const field=el('div',undefined,'personal-field'),select=el('select'),label=el('label',personalLabels[key]);
@@ -1858,7 +1960,10 @@ function personalChoice(key,raw,options,emptyLabel){
  editOption.dataset.customChoice='';
  const choices=new Map([['',emptyLabel],...options]);
  function addRecorded(value){
-  if(!choices.has(value))choices.set(value,value.trim()?value.replace(/\r\n?|\n/g,' ↵ '):t('Gespeicherte Leerzeichen'));
+  if(choices.has(value))return;
+  const text=value.trim()?value.replace(/\r\n?|\n/g,' ↵ '):t('Gespeicherte Leerzeichen');
+  // A stored value can read exactly like a suggestion with another meaning.
+  choices.set(value,[...choices.values()].includes(text)?t`„${text}“ · eigener Text`:text);
  }
  addRecorded(raw);
  const recorded=new Set(state.jobs.map(job=>job.personal[key]).filter(value=>typeof value==='string'&&value));
@@ -1876,7 +1981,7 @@ function personalChoice(key,raw,options,emptyLabel){
  function updateChoice(){
   if(!editing()){selectedValue=select.value;customBox.hidden=true;return;}
   if(!customBox.hidden)return;
-  custom.input.value=selectedValue;custom.confirm(selectedValue);
+  custom.replace(selectedValue);
   customBox.hidden=false;custom.input.focus({preventScroll:true});custom.input.select();revealInView(custom.input);
  }
  select.addEventListener('input',updateChoice);
@@ -1941,7 +2046,7 @@ function personalDateField(key,raw){
   if(busy)return;
   if(nativeInvalid()){calendar.reportValidity();return;}
   useText=!useText;
-  if(useText){text.input.value=value;text.confirm(value);}
+  if(useText)text.replace(value);
   else calendar.value=CockpitPlanning.isoDate(value)||'';
   lastNativeInvalid=false;
   showMode();
@@ -2171,6 +2276,8 @@ function renderResearchDetails(job){
 }
 const detailTaskLabels={profile:t('Stellenprofil'),application:t('Bewerbung'),notes:t('Notizen'),draft:t('Anschreiben'),sources:t('Quellen')};
 let detailTaskJobId=null,activeDetailTask='profile';
+// The tab a personal field is edited in.
+const personalTask=key=>key==='notes'?'notes':key==='cover_letter_draft'?'draft':'application';
 function isWritingTask(task){return task==='notes'||task==='draft';}
 function mountDetailTasks(form,contents,writing,onTaskChange){
  const tabs=el('div',undefined,'detail-tabs');
@@ -2242,84 +2349,328 @@ function openDetailTask(task,target,options){
  focusFinderTarget(target||tab,options);
 }
 const personalEditors=new WeakMap();
-const editorLabels={...personalLabels,cover_letter_draft:t('Anschreiben'),favorite:t('Merken')};
-// A page reload can interrupt even a confirmed save. Store only changed text in
-// this tab on pagehide, never in the durable list preferences or in research.
-const interruptedKey=()=>storageScope()?'jobcockpit.interrupted:'+storageScope():null;
-window.addEventListener('pagehide',event=>{
- if(event.persisted||!dirty||$('jobs-view').hidden||workspace?.changed)return;
- const owner=personalEditors.get($('detail').querySelector('form'));
- const draft=owner?.interruption(),key=interruptedKey();
- if(!draft||!key)return;
- try{
-  const entries=CockpitPersonal.readInterruptions(key);
-  entries.push(draft);
-  sessionStorage.setItem(key,JSON.stringify(entries));
- }catch{/* The leave warning and explicit download work without browser storage. */}
+const saveRowSize=window.ResizeObserver&&new ResizeObserver(rows=>{
+ const shown=rows.find(({target})=>target.offsetHeight);
+ if(shown)document.documentElement.style.setProperty('--save-row',shown.target.offsetHeight+'px');
 });
+const editorLabels={...personalLabels,cover_letter_draft:t('Anschreiben'),favorite:t('Merken')};
+// A reload, a crash or a killed browser can interrupt even a confirmed save.
+// Keep only changed text in this tab, never in the durable list preferences or
+// in research. The open editor owns one copy and replaces it while typing. A
+// crash sends no closing event, so the copy cannot wait for pagehide.
+const interruptedKey=()=>storageScope()?'jobcockpit.interrupted:'+storageScope():null;
+const openCopy=newLocalId('TAB');
+let openCopyTimer=null,openCopyStored=null,withdrawnCopy=null,openCopyMoving=false,restoredCopy=null;
+// A restored entry and the copy of its new editor change places in one write.
+// Between two writes the text would exist only on screen. If that write fails,
+// the restored entry stays until a later one succeeds.
+function changeOpenCopy(draft,restored=restoredCopy){
+ clearTimeout(openCopyTimer);openCopyTimer=null;
+ const key=interruptedKey();
+ if(!key)return;
+ const write=draft=>CockpitPersonal.changeInterruptions(key,entries=>[
+  ...entries.filter(entry=>entry.copy!==openCopy&&JSON.stringify(entry)!==restored),...(draft?[{...draft,copy:openCopy}]:[])
+ ]);
+ // With hardly any room left, the text counts more than the place of the cursor.
+ const written=write(draft)||Boolean(draft)&&write({...draft,caret:undefined,partial:draft.partial||undefined});
+ restoredCopy=written?null:restored;
+ if(written)openCopyStored=draft;
+ const warning=draft&&!written?t('Der Browser kann offene Eingaben gerade nicht zwischensichern. Speichere sie, bevor du die Seite verlässt.'):'';
+ if($('copy-warning').textContent!==warning)$('copy-warning').textContent=warning;
+}
+function dropOpenCopy(){changeOpenCopy(null);}
+// The key belongs to the file that was loaded, so this stays correct even when
+// the server has meanwhile switched to another file or program version.
+// While an action is running the editor may still close, so look again later.
+function keepOpenCopy(restored){
+ if(openCopyMoving)return;
+ const draft=openInput();
+ changeOpenCopy(draft,restored);
+ if(busy)scheduleOpenCopy();
+ else if(leaving){
+  // Its editor is still open if the next view did not open.
+  const entry=leaving;leaving=null;
+  if(draft?.id!==entry.id||draft.form!==entry.form)offerGivenUp(entry);
+ }
+}
+// Text on its way to another editor keeps its copy until the new one replaces it.
+async function moveOpenInput(move){
+ keepOpenCopy();openCopyMoving=true;
+ try{await move();}
+ finally{openCopyMoving=false;keepOpenCopy();}
+}
+function openInput(){
+ if(!dirty){withdrawnCopy=null;return null;}
+ // Words discarded on another page stay discarded until they change or are sent again.
+ const mine=({key,value})=>!withdrawnCopy?.fields.some(field=>field.key===key&&field.value===value);
+ const editor=$('detail').querySelector('form');
+ if(!$('jobs-view').hidden&&editor!==openCorrection?.form){
+  const copy=personalEditors.get(editor)?.interruption(),fields=copy?.fields.filter(mine);
+  return fields?.length?{...copy,fields}:null;
+ }
+ for(const [form,draft] of Object.entries(formDrafts)){
+  // The fields of a form belong together, unlike the personal ones above.
+  const copy=$(draft.view+'-view').hidden?null:draft.read();
+  if(copy?.fields.some(mine))return {...copy,form};
+ }
+ return null;
+}
+// The other editors share this copy. A new record gets its ID before the first
+// save, so a retry after a crash finds that record instead of adding one.
+const formDrafts={
+ correction:{
+  view:'jobs',place:t('Stellendaten bearbeiten'),
+  caption:(values,{id})=>state.jobs.find(job=>job.id===id)?.research.title||values.title||id,
+  read:()=>openCorrection.read(),
+  settled(entry,values){
+   const job=state.jobs.find(item=>item.id===entry.id);
+   if(!(job?.research_version>entry.version))return false;
+   if(entry.attempt&&!entry.refused&&job.last_correction_id===entry.attempt&&entry.fields.every(({value,submitted})=>value===submitted))return true;
+   // Equal facts settle it only if there is no reason or source check to keep.
+   return entry.fields.every(({key,value})=>correctionFields.includes(key)&&(key==='requirements'?value:value.trim())===(job.research[key]??''));
+  },
+  async restore(entry,values){
+   const job=state.jobs.find(item=>item.id===entry.id);
+   if(!knownVersion(job?.research_version)||job.research_version<entry.version){
+    message(t('Bitte den Stand dieser Stelle neu laden. Die Eingaben bleiben im Tab erhalten.'));return false;
+   }
+   if(!await switchView('jobs'))return false;
+   detailOrigin=null;selected=job.id;comparisonOpen=false;
+   renderList();renderDetail();revealDetail();
+   const facts=name=>Object.fromEntries(entry.fields.filter(({key})=>correctionFields.includes(key)).map(field=>[field.key,field[name]]));
+   const newer=job.research_version>entry.version,sent=entry.fields.every(({submitted})=>submitted!==undefined);
+   // A newer version goes through the editor's own comparison, which starts
+   // from the version this text was based on.
+   renderCorrection(newer?{...job,research_version:entry.version,research:{...job.research,...facts('before')}}:job,{
+    patch:facts('value'),reason:values.reason??'',review:false,url:values.review_source_url,checkedOn:values.review_checked_on,
+    notice:(newer?t('Wiederhergestellt. Prüfe zuerst den gespeicherten Stand.'):t('Wiederhergestellt. Noch nicht gespeichert.'))+(values.review_source_url!==undefined?t(' Eine weitere Quellenprüfung bitte ausdrücklich auswählen.'):''),
+    unclear:newer?{id:entry.attempt,refused:!sent||!!entry.refused,fields:sent?Object.fromEntries(entry.fields.map(({key,submitted})=>[key,submitted])):null}:null
+   });
+   return true;
+  }
+ },
+ manual:{
+  view:'new',place:t('Stelle hinzufügen'),
+  caption:({title,employer})=>title||employer||t('Neue Stelle'),
+  read(){
+   manualId??=newLocalId('LOCAL');
+   // The browser reports a half-typed date as empty. That is not a decision
+   // to clear it, so keep the date that was sent.
+   const unfinished=unfinishedDates(),sent=manualSubmitted;
+   return {id:manualId,version:1,partial:unfinished.length>0,fields:[...manualForm.elements].filter(field=>field.name)
+    .map(field=>({key:field.name,before:'',value:unfinished.includes(field)?sent?.[field.name]??'':field.value,
+     ...(sent?{submitted:sent[field.name]??''}:{})})).filter(({value,submitted})=>value||submitted)};
+  },
+  // Every name of the form, as a submitted form has it.
+  complete:values=>Object.fromEntries([...manualForm.elements].filter(({name})=>name).map(({name})=>[name,values[name]??''])),
+  sent(entry){return this.complete(Object.fromEntries(entry.fields.map(field=>[field.key,field.submitted??field.value])));},
+  settled(entry,values){
+   const job=state.jobs.find(item=>item.id===entry.id);
+   if(!job||!completePersonalBase(job))return false;
+   const {edits,differences}=CockpitPersonal.reconcileCapture(this.sent(entry),this.complete(values),job);
+   return !differences.length&&!Object.keys(edits).length;
+  },
+  async restore(entry,values){
+   if(!await openNewJob())return false;
+   manualId=entry.id;
+   fillCaptureForm(values);
+   if(state.jobs.some(job=>job.id===entry.id)){
+    manualSubmitted=this.sent(entry);manualSaveUncertain=true;
+    $('manual-recovery').hidden=false;$('create-manual').disabled=true;
+   }
+   markManualEdit();
+   return true;
+  }
+ },
+ snippet:{
+  view:'snippets',place:t('Textbausteine'),
+  caption:({title})=>title.trim()||t('Neuer Baustein'),
+  read(){
+   if($('snippet-editor').hidden)return null;
+   if(!snippetBase)creationId??=newLocalId('TEXT');
+   const now=snippetInput(),fields=['title','body'].map(key=>({key,before:snippetBase?.[key]??'',value:now[key],
+    ...(sentSnippet?{submitted:sentSnippet[key]}:{})}));
+   // Going back to the first wording after an unclear save is an edit, too.
+   if(!fields.some(({before,value,submitted=before})=>value!==before||value!==submitted))return null;
+   return {id:snippetBase?.id??creationId,version:snippetBase?.version??1,created:!snippetBase,fields};
+  },
+  settled(entry,values){
+   const stored=state.snippets?.find(item=>item.id===entry.id),wanted=normalizedSnippet(values);
+   return stored?.title===wanted.title&&stored.body===wanted.body;
+  },
+  async restore(entry,values){
+   const stored=state.snippets?.find(item=>item.id===entry.id);
+   // Only the version this text started from can be edited directly. Any other
+   // goes through the same comparison as a save without a reply.
+   const compare=!!stored&&(entry.created||stored.version!==entry.version);
+   const each=name=>Object.fromEntries(entry.fields.map(field=>[field.key,field[name]]));
+   if(!await switchView('snippets'))return false;
+   editSnippet(stored&&!compare?entry.id:null,{open:true});
+   if(entry.created)creationId=entry.id;
+   else if(compare)snippetBase={id:entry.id,version:entry.version,...each('before')};
+   if(compare){
+    sentSnippet=entry.fields.every(field=>field.submitted!==undefined)?each('submitted'):null;
+    pendingSnippet={id:entry.id,version:entry.created?0:entry.version,submitted:sentSnippet};
+   }
+   fillSnippet(values);
+   $('snippet-body').dispatchEvent(new Event('input',{bubbles:true}));
+   restoreSnippetSaveButton();
+   if(compare)focusFinderTarget($('refresh-snippets'));else revealSnippetEditor();
+   return true;
+  }
+ }
+};
+// Continuous typing must not postpone the copy. Write at a steady pace.
+function scheduleOpenCopy(){openCopyTimer??=setTimeout(()=>keepOpenCopy(),500);}
+// Many actions can finish an edit. Look again after each instead of in all of them.
+for(const type of ['click','submit','close'])document.addEventListener(type,()=>{if(openCopyStored)scheduleOpenCopy();},true);
+// The page can end before the reply, so its copy must hold the words being sent.
+// Sending also makes text current again that was discarded on another page.
+function keepSentCopy(){withdrawnCopy=null;keepOpenCopy();}
+window.addEventListener('pagehide',()=>keepOpenCopy());
+// The browser can bring back a page as it was. Its records may be old, so only
+// withdraw offers whose entry is gone and leave the entries themselves alone.
+// If this page's own copy is gone, another page discarded or took it over.
+window.addEventListener('pageshow',event=>{
+ if(!event.persisted||!interruptedKey())return;
+ const entries=CockpitPersonal.readInterruptions(interruptedKey()),stored=new Set(entries.map(entry=>JSON.stringify(entry)));
+ for(const item of [...$('interrupted-work').children])if(!stored.has(offeredEntries.get(item)))item.remove();
+ if(openCopyStored&&!entries.some(entry=>entry.copy===openCopy)){
+  const {fields}=openCopyStored,again=({key})=>fields.some(field=>field.key===key);
+  withdrawnCopy={fields:[...fields,...(withdrawnCopy?.fields??[]).filter(field=>!again(field))]};openCopyStored=null;
+ }
+});
+const offeredEntries=new WeakMap();
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&openCopyTimer!==null)keepOpenCopy();});
 function renderInterruptions(){
  const host=$('interrupted-work'),key=interruptedKey();
  host.replaceChildren();
  if(!key)return;
- const copies=CockpitPersonal.readInterruptions(key);
- for(const entry of [...copies]){
-  const job=state.jobs.find(item=>item.id===entry.id);
-  if(!job||!completePersonalBase(job)||job.personal_version<entry.version)continue;
-  const keys=entry.fields.map(field=>field.key);
-  if(!keys.every(name=>Object.hasOwn(editorLabels,name)&&name!=='favorite'))continue;
-  const remove=()=>{
-   copies.splice(copies.indexOf(entry),1);
-   try{
-    if(copies.length)sessionStorage.setItem(key,JSON.stringify(copies));
-    else sessionStorage.removeItem(key);
-   }catch{/* Reading the copy does not require persistent storage. */}
-  };
-  const savedFields=row=>Object.fromEntries(keys.map(name=>[name,name==='cover_letter_draft'?row.cover_letter_draft:row.personal[name]]));
-  const initial=savedFields(job);
-  if(entry.fields.every(field=>field.value===initial[field.key])){remove();continue;}
-  const item=el('section',undefined,'interrupted-item'),title=el('div');
-  item.dataset.interruptedId=job.id;
-  title.append(el('strong',t('Unterbrochene Eingabe · ')+job.research.title),
-   el('p',job.research.employer+' · '+keys.map(name=>editorLabels[name]).join(', ')+
-    (entry.partial?t(' · Unvollständige Kalenderangabe fehlt.'):'')));
-  const discard=dashboardButton(t('Verwerfen'),()=>{
-   if(!busy&&window.confirm(t('Diese ungespeicherten Eingaben aus dem Tab verwerfen?'))){
-    remove();item.remove();renderToday();renderOverview();
-    if(selected===job.id&&!dirty)renderDetail();
-   }
-  });
-  const restore=dashboardButton(t('Im Editor wiederherstellen'),async()=>{
-   if(busy||workspace?.changed)return;
-   if(dirty){message(t('Speichere zuerst die offenen Eingaben.'));return;}
-   // A confirmed save can advance the in-memory base even when refreshing
-   // the rest of the workspace failed. Never merge against the old banner.
-   const current=state.jobs.find(row=>row.id===entry.id);
-   if(!current||!completePersonalBase(current)||current.personal_version<entry.version){
-    message(t('Bitte den Stand dieser Stelle neu laden. Die Eingaben bleiben im Tab erhalten.'));return;
-   }
-   const stored=savedFields(current);
-   const local=Object.fromEntries(entry.fields.map(field=>[field.key,field.value]));
-   const base=Object.fromEntries(entry.fields.map(field=>[field.key,field.before]));
-   const submitted=current.personal_version>entry.version&&entry.fields.some(field=>field.submitted!==undefined)?
-    Object.fromEntries(entry.fields.map(field=>[field.key,field.submitted??field.before])):null;
-   const {values,conflicts}=CockpitPersonal.reconcile(base,local,stored,submitted);
-   if(conflicts.length){
-    busy=true;
-    try{
-     const chosen=await CockpitPersonal.chooseConflicts(personalConflictContext(current),conflicts,editorLabels,local,stored);
-     if(!chosen)return;
-     Object.assign(values,chosen);
-    }finally{busy=false;}
-   }
-   detailOrigin=null;selected=job.id;comparisonOpen=false;
-   await switchView('jobs');
-   renderList();renderDetail();revealDetail();
-   const task=keys.includes('cover_letter_draft')?'draft':keys.includes('notes')?'notes':'application';
-   personalEditors.get($('detail').querySelector('form')).restore(values,task,task===entry.task?entry.caret:null);
-   remove();item.remove();renderToday();renderOverview();
-  },'primary');
-  item.append(title,restore,discard);host.append(item);
+ for(const entry of CockpitPersonal.readInterruptions(key)){
+  if(entry.copy===openCopy)continue;
+  const stored=JSON.stringify(entry);
+  const remove=()=>CockpitPersonal.changeInterruptions(key,entries=>entries.filter(item=>JSON.stringify(item)!==stored));
+  if(entrySettled(entry)){remove();continue;}
+  const item=interruptionOffer(entry,remove);
+  if(item){host.append(item);offeredEntries.set(item,stored);}
  }
+ if(leaving&&entrySettled(leaving))leaving=null;
+ if(givenUp&&entrySettled(givenUp.entry))forgetGivenUp();
+ else if(givenUp)offerGivenUp(givenUp.entry);
+}
+// Are these words saved by now? Ask this only of a state that was just read.
+function entrySettled(entry){
+ if(entry.form)return Object.hasOwn(formDrafts,entry.form)&&
+  formDrafts[entry.form].settled(entry,Object.fromEntries(entry.fields.map(field=>[field.key,field.value])));
+ const job=state.jobs.find(item=>item.id===entry.id);
+ return !!job&&completePersonalBase(job)&&job.personal_version>=entry.version&&
+  entry.fields.every(({key,value})=>value===(key==='cover_letter_draft'?job.cover_letter_draft:job.personal[key]));
+}
+function offerGivenUp(entry){
+ forgetGivenUp();
+ const item=interruptionOffer(entry,forgetGivenUp,true);
+ if(item){givenUp={entry,item};$('interrupted-work').append(item);}
+}
+// After a lost reply only the server knows what was saved.
+async function readBeforeRestore(entry){
+ if(!entry.fields.some(({submitted})=>submitted!==undefined))return true;
+ // The editor that is open now is about to be replaced. Nobody may type into it.
+ const origin=document.activeElement,unlock=lockControls(document);
+ try{await load();}
+ catch(error){message(t('Stand konnte nicht geladen werden. Eingaben sind weiter verfügbar.')+' '+error.message);return false;}
+ finally{unlock();returnFocus(origin);}
+ if(!givenUp)message(t('Diese Eingaben sind bereits gespeichert.'),'status');
+ return !!givenUp;
+}
+function interruptionOffer(entry,remove,wasGivenUp=false){
+ const intro=wasGivenUp?t('Verworfene Eingabe · '):t('Unterbrochene Eingabe · ');
+ const discardButton=after=>dashboardButton(wasGivenUp?t('Ausblenden'):t('Verwerfen'),()=>{
+  if(busy||!wasGivenUp&&!window.confirm(t('Diese ungespeicherten Eingaben aus dem Tab verwerfen?')))return;
+  if(remove()===false){
+   if(!item.querySelector('[role=alert]')){
+    const warning=el('p',t('Der Browser konnte die Kopie in diesem Tab nicht löschen. Versuche es erneut.'));
+    warning.setAttribute('role','alert');item.append(warning);
+   }
+   return;
+  }
+  item.remove();after?.();
+ });
+ const item=el('section',undefined,'interrupted-item'),title=el('div');
+ // After a decision the way back is offered, but not urged.
+ const emphasis=wasGivenUp?undefined:'primary';
+ if(wasGivenUp)item.dataset.givenUp='';
+ if(entry.form)return formInterruption(entry,{item,title,intro,emphasis,discardButton,wasGivenUp});
+ const job=state.jobs.find(item=>item.id===entry.id);
+ if(!job||!completePersonalBase(job)||job.personal_version<entry.version)return null;
+ const keys=entry.fields.map(field=>field.key);
+ if(!keys.every(name=>Object.hasOwn(editorLabels,name)&&name!=='favorite'))return null;
+ const savedFields=row=>Object.fromEntries(keys.map(name=>[name,name==='cover_letter_draft'?row.cover_letter_draft:row.personal[name]]));
+ if(!wasGivenUp)item.dataset.interruptedId=job.id;
+ title.append(el('strong',intro+job.research.title),
+  el('p',job.research.employer+' · '+keys.map(name=>editorLabels[name]).join(', ')+
+   (entry.partial?t(' · Unvollständige Kalenderangabe fehlt.'):'')));
+ // Views and editors know about interrupted entries, but not about this offer.
+ const discard=discardButton(()=>{
+  if(wasGivenUp)return;
+  renderToday();renderOverview();
+  if(selected===job.id&&!dirty)renderDetail();
+ });
+ const restore=dashboardButton(t('Im Editor wiederherstellen'),async()=>{
+  if(busy||workspace?.changed)return;
+  if(dirty){message(t('Speichere zuerst die offenen Eingaben.'));return;}
+  if(wasGivenUp&&!await readBeforeRestore(entry))return;
+  // A confirmed save can advance the in-memory base even when refreshing
+  // the rest of the workspace failed. Never merge against the old banner.
+  const current=state.jobs.find(row=>row.id===entry.id);
+  if(!current||!completePersonalBase(current)||current.personal_version<entry.version){
+   message(t('Bitte den Stand dieser Stelle neu laden. Die Eingaben bleiben im Tab erhalten.'));return;
+  }
+  const stored=savedFields(current);
+  const local=Object.fromEntries(entry.fields.map(field=>[field.key,field.value]));
+  const base=Object.fromEntries(entry.fields.map(field=>[field.key,field.before]));
+  const submitted=current.personal_version>entry.version&&entry.fields.some(field=>field.submitted!==undefined)?
+   Object.fromEntries(entry.fields.map(field=>[field.key,field.submitted??field.before])):null;
+  const {values,conflicts}=CockpitPersonal.reconcile(base,local,stored,submitted,current.personal_version-entry.version);
+  if(conflicts.length){
+   busy=true;
+   try{
+    const chosen=await CockpitPersonal.chooseConflicts(personalConflictContext(current),conflicts,editorLabels,local,stored);
+    if(!chosen)return;
+    Object.assign(values,chosen);
+   }finally{busy=false;}
+  }
+  detailOrigin=null;selected=job.id;comparisonOpen=false;
+  await switchView('jobs');
+  renderList();renderDetail();revealDetail();
+  // Go on where the last change was made, unless nothing is left to save there.
+  const open=keys.filter(name=>values[name]!==stored[name]),tasks=(open.length?open:keys).map(personalTask);
+  const task=[entry.task,'draft','notes','application'].find(name=>tasks.includes(name));
+  // The stored caret only fits the text it was stored with.
+  const key={draft:'cover_letter_draft',notes:'notes'}[task],same=task===entry.task&&values[key]===local[key];
+  const own=Object.fromEntries(conflicts.map(name=>[name,local[name]]));
+  personalEditors.get($('detail').querySelector('form')).restore(values,task,same?entry.caret:null,own);
+  if(wasGivenUp)forgetGivenUp();
+  keepOpenCopy(JSON.stringify(entry));item.remove();renderToday();renderOverview();
+ },emphasis);
+ item.append(title,restore,discard);
+ return item;
+}
+function formInterruption(entry,{item,title,intro,emphasis,discardButton,wasGivenUp}){
+ const draft=Object.hasOwn(formDrafts,entry.form)?formDrafts[entry.form]:null;
+ const values=Object.fromEntries(entry.fields.map(field=>[field.key,field.value]));
+ if(!draft)return null;
+ item.dataset.interruptedForm=entry.form;
+ title.append(el('strong',intro+draft.caption(values,entry)),
+  el('p',draft.place+(entry.partial?t(' · Unvollständige Kalenderangabe fehlt.'):'')));
+ item.append(title,dashboardButton(t('Im Editor wiederherstellen'),async()=>{
+  if(busy||workspace?.changed)return;
+  if(dirty){message(t('Speichere zuerst die offenen Eingaben.'));return;}
+  if(wasGivenUp&&!await readBeforeRestore(entry))return;
+  if(!await draft.restore(entry,values))return;
+  if(wasGivenUp)forgetGivenUp();
+  keepOpenCopy(JSON.stringify(entry));item.remove();
+ },emphasis),discardButton());
+ return item;
 }
 function interruptionFor(id){
  return [...$('interrupted-work').children].find(item=>item.dataset.interruptedId===id);
@@ -2440,8 +2791,14 @@ function renderPersonalEditor(job,profile,sources,sectionLink){
                             ['next_step',t('Nächster Schritt')],['followup_on',t('Wiedervorlage')]]){
    const raw=job.personal[key];
    if(!raw?.trim())continue;
-   const item=el('div',undefined,'personal-overview-item'),value=el('dd');item.dataset.personalSummary=key;
-   item.append(el('dt',label),value);
+   const item=el('div',undefined,'personal-overview-item'),entry=el('dd');item.dataset.personalSummary=key;
+   const value=dashboardButton('',()=>{
+    if(busy)return;
+    const host=fields[key].field??fields[key].input.parentElement;
+    openDetailTask('application',host.querySelector(':is(select,input,textarea):not([hidden])'),{block:'center'});
+   },'personal-overview-value');
+   value.title=label+t(' bearbeiten');
+   entry.append(value);item.append(el('dt',label),entry);
    const date=(key==='followup_on'||key==='applied_on')&&CockpitPlanning.isoDate(raw);
    if(date){
     const time=el('time',catalogDate(date));time.dateTime=date;value.append(time);
@@ -2483,8 +2840,11 @@ function renderPersonalEditor(job,profile,sources,sectionLink){
 
  const draft=personalText('cover_letter_draft',t('Anschreiben-Entwurf'),job.cover_letter_draft||'');
  draft.input.name='cover_letter_draft';draft.input.className='cover-draft';
- const writing=CockpitWriting.create({notes:fields.notes,draft,profile,snippets:state.snippets},{
-  el,icon:catalogIcon,copyFieldText,revealInView,restoreDocumentScroll,isBusy:()=>busy
+ const letters=state.jobs.filter(other=>other.id!==job.id&&other.cover_letter_draft?.trim())
+  .sort((a,b)=>(b.last_draft_seq??0)-(a.last_draft_seq??0))
+  .map(other=>({id:other.id,employer:other.research.employer,title:other.research.title,body:other.cover_letter_draft}));
+ const writing=CockpitWriting.create({notes:fields.notes,draft,profile,snippets:state.snippets,letters,employer:()=>job.research.employer},{
+  el,icon:catalogIcon,copyFieldText,revealInView,restoreDocumentScroll,safeLink,today:currentDay,saveSnippet:savePassage,isBusy:()=>busy
  });
  const {notesBody,draftBody}=writing;
  renderRecommendation(notesBody,job.recommendation);
@@ -2499,8 +2859,7 @@ function renderPersonalEditor(job,profile,sources,sectionLink){
  }
  function changedTasks(){
   const changes=new Set(incompleteDates().length?['application']:[]);
-  for(const key of pendingKeys(valuesOf(job),currentValues()))
-   changes.add(key==='notes'?'notes':key==='cover_letter_draft'?'draft':'application');
+  for(const key of pendingKeys(valuesOf(job),currentValues()))changes.add(personalTask(key));
   return changes;
  }
  function editorSnapshot(){
@@ -2516,6 +2875,8 @@ function renderPersonalEditor(job,profile,sources,sectionLink){
  function currentValues(){return {...personalValues(),cover_letter_draft:draft.read(),favorite:favoriteInput.checked};}
  const changedKeys=(a,b)=>Object.keys(valueLabels).filter(key=>a[key]!==b[key]);
  const describe=keys=>keys.map(key=>valueLabels[key]).join(', ');
+ // Where the last change was made, whichever tab is open by now.
+ let lastValues=valuesOf(job),editedTask=null;
  let attempted=null,receiptText='';
  const missingBase=completePersonalBase(job)?'':t('Persönliche Felder oder Versionsangaben fehlen. Lade den Stand neu, um zu speichern.');
  let selectionNeedsReload=unconfirmedPersonal.has(job.id)||Boolean(selectionSupported&&missingBase);
@@ -2525,14 +2886,19 @@ function renderPersonalEditor(job,profile,sources,sectionLink){
  const savedFeedback=t('Gespeicherter Stand');
  let feedback=initialWarning||savedFeedback,kind=initialWarning?'warning':'status';
  const buttons=[];
+ // The pinned save row can wrap. Text being written stops above its real height.
+ saveRowSize?.disconnect();
  function makeActions(task,body,id){
   const row=el('div',undefined,'personal-actions'),save=el('button',t('Speichern'),'primary');
   const status=el('p',undefined,'personal-save-feedback');status.id=id;status.tabIndex=-1;status.setAttribute('aria-atomic','true');
+  const discard=dashboardButton(t('Verwerfen'),discardEdits,'discard-edits');
+  discard.title=t('Zum gespeicherten Stand dieser Stelle zurückkehren');
   const copy=editorCopyButton('personal',editorSnapshot);
   const reload=el('button',t('Gespeicherten Stand prüfen'),'check-personal');reload.type='button';
-  const controls=el('div',undefined,'personal-action-buttons');controls.append(save,reload,copy);
+  const controls=el('div',undefined,'personal-action-buttons');controls.append(save,discard,reload,copy);
   save.type='submit';save.setAttribute('aria-describedby',id);
-  buttons.push({task,row,save,status,copy,reload,controls});
+  buttons.push({task,row,save,status,discard,copy,reload,controls});
+  saveRowSize?.observe(row);
   reload.addEventListener('click',()=>reloadEditor(status));
   // The next Tab after a failed save goes directly to readback.
   row.append(status,controls);body.append(row);
@@ -2587,14 +2953,17 @@ function renderPersonalEditor(job,profile,sources,sectionLink){
    row.save.setAttribute('aria-disabled',String(!dirty||mustReload||hasIncompleteDate));
    row.save.hidden=!dirty||mustReload;
    row.copy.textContent=hasIncompleteDate?t('Übrige Eingaben herunterladen'):t('Eingabekopie herunterladen');
-   row.copy.hidden=!dirty&&!showReload;
+   row.discard.hidden=!dirty||mustReload;
+   // While saving works, a download only distracts from it.
+   row.copy.hidden=!showReload&&!(dirty&&(hasIncompleteDate||kind==='error'||workspace?.changed));
    row.reload.hidden=!showReload;
-   row.controls.hidden=row.save.hidden&&row.copy.hidden&&row.reload.hidden;
+   row.controls.hidden=[row.save,row.discard,row.copy,row.reload].every(button=>button.hidden);
   }
   if(selectionSupported){
    for(const button of selectionButtons.children)button.setAttribute('aria-disabled',String(dirty||mustReload));
    selectionHint.textContent=dirty&&!mustReload?t('Vor der Sichtung Änderungen speichern.'):'';
    selectionHint.hidden=!selectionHint.textContent;
+   if(selectionHint.hidden)delete selectionHint.dataset.asked;
   }
   selectionReload.hidden=!selectionNeedsReload;
   selectionFeedback.hidden=!selectionStatus.textContent&&!selectionNeedsReload;
@@ -2606,26 +2975,27 @@ function renderPersonalEditor(job,profile,sources,sectionLink){
   selectionStatus.setAttribute('role',role);
   selectionStatus.textContent=text;updateActions();
  }
- function focusFeedback(){
+ function focusFeedback(from=document.activeElement){
   const action=buttons.find(row=>row.task===activeDetailTask);
   if(!action)return;
-  action.status.focus({preventScroll:true});
+  if(from?.matches('input,textarea')&&form.contains(from)&&!from.closest('[hidden]')){
+   // Someone who is writing keeps the cursor. New text is announced by itself.
+   action.status.textContent='';updateActions();returnFocus(from);
+  }else action.status.focus({preventScroll:true});
   revealInView(action.row);
  }
  function lock(){
-  busy=true;
-  const controls=[...$('detail').querySelectorAll('input,textarea,select,button')].map(control=>[control,control.disabled]);
-  for(const [control] of controls)control.disabled=true;
-  return ()=>{
-   busy=false;
-   for(const [control,disabled] of controls)control.disabled=disabled;
-   writing.syncHistory();
-  };
+  const unlock=lockControls($('detail'));
+  return ()=>{unlock();writing.syncHistory();};
  }
  function updateDraft(event){
   if(busy||event?.target?.closest('.snippet-picker'))return;
   updatePlanPrompt();
+  const values=currentValues(),changed=changedKeys(lastValues,values).find(key=>key!=='favorite');
+  if(changed)editedTask=personalTask(changed);
+  lastValues=values;
   dirty=changedTasks().size>0;
+  scheduleOpenCopy();
   if(!mustReload)receiptText='';
   if(mustReload)updateActions();
   else if(incompleteDates().length)setFeedback(t('Ungespeicherte Änderungen · Datum vervollständigen oder leeren.'),'warning');
@@ -2651,13 +3021,39 @@ function renderPersonalEditor(job,profile,sources,sectionLink){
  });
  form.addEventListener('input',updateDraft);
  form.addEventListener('change',updateDraft);
+ function discardEdits(){
+  if(busy||!dirty||mustReload)return;
+  const saved=valuesOf(job),keys=[...new Set([...changedKeys(saved,currentValues()),...incompleteDates()])];
+  if(!window.confirm(t('Ungespeicherte Änderungen verwerfen?')+'\n'+describe(keys)))return;
+  const writingTasks={notes:'notes',cover_letter_draft:'draft'};
+  for(const key of keys){
+   if(key==='favorite'){favoriteInput.checked=saved.favorite;showFavorite();}
+   else if(Object.hasOwn(writingTasks,key)){
+    writing.returnTo(writingTasks[key],saved[key]);
+    // Text fields show other line breaks than the stored ones. Pair them again.
+    (key==='notes'?fields.notes:draft).confirm(saved[key]);
+   }
+   else fields[key].replace(saved[key],{wayBack:true});
+  }
+  updateDraft();keepOpenCopy();
+  setFeedback(keys.some(key=>key==='next_step'||Object.hasOwn(writingTasks,key))?
+   t('Änderungen verworfen. Rückgängig holt den Text zurück.'):t('Änderungen verworfen.'));
+  const target={notes:fields.notes.input,draft:draft.input}[activeDetailTask]??fields.next_step.input;
+  target.focus({preventScroll:true});
+ }
 
+ // Only text fields have a way back. Status, priority and dates are chosen anew.
+ function wayBackHint(conflicts,values,stored){
+  const keys=conflicts.filter(key=>['notes','cover_letter_draft','next_step'].includes(key)&&values[key]===stored[key]);
+  return keys.length?' '+t('Rückgängig holt deine Eingabe zurück: ')+describe(keys)+'.':'';
+ }
  // A GET is safe even if the previous POST committed. Keep mounted controls,
  // caret positions and subsequent edits. Only overlap requires a human choice.
  async function reloadEditor(status){
   if(busy||!form.isConnected)return;
   if(incompleteDates().length){openDetailTask('application');form.reportValidity();return;}
   const fromSelection=status===selectionStatus;
+  keepOpenCopy();
   const local=currentValues(),base=valuesOf(job),unlock=lock();
   if(fromSelection)setSelectionFeedback(t('Stand wird geprüft …'));
   else setFeedback(t('Stand wird geprüft …'));
@@ -2673,7 +3069,7 @@ function renderPersonalEditor(job,profile,sources,sectionLink){
     throw Error(t('Geänderte Angaben ohne neue Version. Arbeitsdatei prüfen.'));
    const submitted=attempted&&fresh.personal_version>job.personal_version?attempted.values:null;
    const match=submitted&&!changedKeys(submitted,stored).length;
-   const {values,conflicts,fromStorage}=CockpitPersonal.reconcile(base,local,stored,submitted);
+   const {values,conflicts,fromStorage}=CockpitPersonal.reconcile(base,local,stored,submitted,fresh.personal_version-job.personal_version);
    if(conflicts.length){
     const choices=await CockpitPersonal.chooseConflicts(personalConflictContext(fresh),conflicts,valueLabels,local,stored);
     if(!choices)throw Error(t('Abgleich abgebrochen.'));
@@ -2685,10 +3081,11 @@ function renderPersonalEditor(job,profile,sources,sectionLink){
     favorite:fresh.favorite,cover_letter_draft:fresh.cover_letter_draft});
    if(selectionSupported)job.selection=fresh.selection;
    for(const [key,field] of Object.entries({...fields,cover_letter_draft:draft})){
-    if(values[key]!==local[key])field.replace(values[key]);
+    // A wrong choice can be undone. What only changed elsewhere stays.
+    if(values[key]!==local[key])field.replace(values[key],{wayBack:conflicts.includes(key)});
     else if(values[key]===stored[key])field.confirm(stored[key]);
    }
-   favoriteInput.checked=values.favorite;showFavorite();
+   favoriteInput.checked=values.favorite;showFavorite();lastValues=currentValues();
    mustReload=false;selectionNeedsReload=false;showReload=false;recoveryReason='';
    dirty=changedTasks().size>0;
    updateOverview();
@@ -2704,8 +3101,9 @@ function renderPersonalEditor(job,profile,sources,sectionLink){
     ?(match?t('Deine letzten Änderungen sind noch nicht gespeichert.'):t('Stand geprüft. Deine Änderungen sind noch nicht gespeichert.'))
     :(match?t('Speicherung bestätigt.'):t('Gespeicherter Stand geprüft.'));
    attempted=null;
+   keepOpenCopy();
    setSelectionFeedback(fromSelection?t('Stand geprüft. ')+selectionLabels[selectionOf(job)]:'');
-   setFeedback(text,dirty||researchChanged?'warning':'status');
+   setFeedback(text+wayBackHint(conflicts,values,stored),dirty||researchChanged?'warning':'status');
    done=true;
   }catch(error){
    const notice=[recoveryReason,t('Stand konnte nicht geladen werden. Eingaben sind weiter verfügbar.'),error.message].filter(Boolean).join(' ');
@@ -2720,6 +3118,7 @@ function renderPersonalEditor(job,profile,sources,sectionLink){
   }
  }
  async function changeSelection(decision){
+  if(!busy&&!selectionHint.hidden)selectionHint.dataset.asked='';
   if(busy||dirty||mustReload||unconfirmedPersonal.has(job.id)||!form.isConnected||decision===selectionOf(job))return;
   const trigger=document.activeElement;
   const unlock=lock();
@@ -2754,6 +3153,9 @@ function renderPersonalEditor(job,profile,sources,sectionLink){
   if(!selectionSupported&&(typeof job.favorite==='boolean'||favoriteInput.checked!==savedFavorite()))optional.favorite=favoriteInput.checked;
   const values=currentValues(),keys=changedKeys(valuesOf(job),values);
   receiptText='';
+  // From here on the text may be saved, even if the tab dies before the reply.
+  attempted={values,keys};
+  keepSentCopy();
   const unlock=lock();
   let failed=false;
   setFeedback(t('Wird gespeichert …'));
@@ -2765,6 +3167,7 @@ function renderPersonalEditor(job,profile,sources,sectionLink){
    for(const [key,field] of Object.entries(fields))field.confirm(payload[key]);
    if('cover_letter_draft' in optional)draft.confirm(optional.cover_letter_draft);
    dirty=false;showReload=false;attempted=null;
+   dropOpenCopy();
    receiptText=describe(keys)+t(' · Persönliche Version ')+result.version;
    updateOverview();
    setFeedback(t('Speicherung bestätigt. Stand wird aktualisiert …'));
@@ -2797,13 +3200,15 @@ function renderPersonalEditor(job,profile,sources,sectionLink){
    }
   }catch(error){
    const rejected=definiteWriteRejection(error);
-   const conflict=error.status===409||/zwischenzeitlich geändert/i.test(error.details?.error||'');
+   const elsewhere=/zwischenzeitlich geändert/i.test(error.details?.error||''),conflict=error.status===409||elsewhere;
    mustReload=!rejected||conflict||error.beforeWrite===true;showReload=mustReload;
+   if(rejected)attempted=null;
+   keepOpenCopy();
    if(mustReload){
-    attempted=!rejected?{values,keys}:null;
     unconfirmedPersonal.add(job.id);renderList();
    }
-   const notice=rejected?t('Nicht gespeichert. Eingaben sind weiter verfügbar. ')+error.message:
+   const notice=rejected?(elsewhere?t('Nicht gespeichert. Diese Stelle wurde inzwischen anderswo geändert. Prüfe zuerst den gespeicherten Stand. Deine Eingaben bleiben erhalten.'):
+     t('Nicht gespeichert. Eingaben sind weiter verfügbar. ')+error.message):
     t('Speichern nicht bestätigt. Die Eingaben können bereits gespeichert sein. Prüfe den Stand, bevor du erneut speicherst.');
    recoveryReason=mustReload?notice:'';
    if(mustReload)receiptText=describe(keys)+' · '+job.research.employer;
@@ -2811,7 +3216,7 @@ function renderPersonalEditor(job,profile,sources,sectionLink){
    failed=true;
   }finally{
    unlock();
-   if(failed)focusFeedback();
+   if(failed)focusFeedback(trigger);
    else if(trigger&&document.activeElement===document.body){
     if(trigger.closest('[hidden]'))focusFeedback();
     else trigger.focus({preventScroll:true});
@@ -2838,7 +3243,7 @@ function renderPersonalEditor(job,profile,sources,sectionLink){
    const facts=decisionFacts(job),requirements=facts.querySelector('.detail-requirements');
    if(requirements&&profile.closest('.draft-reference'))facts.prepend(requirements);
    profile.replaceChildren(facts);
-   updatePlanPrompt();
+   updatePlanPrompt();writing.updateTools();
    sources.replaceChildren(...renderResearchDetails(job).childNodes);
    updateAdvice(mustReload);
    researchNotice.textContent=t('Stellenprofil aktualisiert')+(changed.length?' · '+changed.map(key=>labels[key]).join(', '):'');
@@ -2848,20 +3253,25 @@ function renderPersonalEditor(job,profile,sources,sectionLink){
    const invalid=incompleteDates();
    const keys=pendingKeys(base,local).filter(key=>!invalid.includes(key)&&key!=='favorite');
    if(!keys.length)return null;
-   const field=activeDetailTask==='notes'?fields.notes.input:draft.input;
-   return {id:job.id,version:job.personal_version,task:activeDetailTask,caret:field.selectionStart,
+   const tasks=keys.map(personalTask),task=[editedTask,'draft','notes','application'].find(name=>tasks.includes(name));
+   const field=task==='notes'?fields.notes.input:draft.input;
+   return {id:job.id,version:job.personal_version,task,caret:field.selectionStart,
     fields:keys.map(key=>({key,before:base[key],value:local[key],submitted:attempted?.values[key]})),partial:invalid.length>0};
   },
-  restore(values,task,caret){
+  restore(values,task,caret,own={}){
    for(const [key,value] of Object.entries(values)){
-    const field=key==='cover_letter_draft'?draft:fields[key];
-    if(field.read()!==value)field.replace(value);
+    const field=key==='cover_letter_draft'?draft:fields[key],wayBack=Object.hasOwn(own,key);
+    // The own text goes in first, so that a wrong choice can be undone.
+    if(wayBack)field.replace(own[key]);
+    if(field.read()!==value)field.replace(value,{wayBack});
    }
-   updateDraft();
+   updateDraft();editedTask=task;
    const focus=task==='notes'?fields.notes.input:task==='draft'?draft.input:fields.next_step.input;
    openDetailTask(task,focus,{block:'center'});
    if(Number.isSafeInteger(caret)&&task!=='application')focus.setSelectionRange(caret,caret);
-   if(dirty)setFeedback(t('Eingaben aus diesem Tab · noch nicht gespeichert.'),'warning');
+   const hint=wayBackHint(Object.keys(own),values,valuesOf(job));
+   if(dirty)setFeedback(t('Eingaben aus diesem Tab · noch nicht gespeichert.')+hint,'warning');
+   else if(hint)setFeedback(hint.trim());
   }
  });
  return form;
@@ -3387,8 +3797,7 @@ function mountProposalDecisions(entry,actions,warnings,failure){
      message(t`Vorschlag ${proposal.id} wurde ${accept?t('übernommen'):t('verworfen')}. Nur die Liste konnte nicht aktualisiert werden. Über „Heute“ neu laden: ${error.message}`);
     }
    }catch(error){
-    const definite=error.beforeWrite===true||([400,409].includes(error.status)&&typeof error.details?.error==='string');
-    if(!definite){
+    if(!definiteWriteRejection(error)){
      message('');
      uncertainResolutions.set(proposal.id,{jobId:proposal.job_id,base:proposal.base_version,signature:proposalSignature(proposal),path:state.active_database?.path,
       notice:t`Vorschlag ${proposal.id} (${proposal.job_id}): ${accept?t('Übernahme'):t('Verwerfen')} nicht bestätigt. Die Entscheidung kann bereits gespeichert sein. Prüfe den gespeicherten Stand, bevor du erneut entscheidest.`});
@@ -3509,11 +3918,10 @@ async function switchView(view,{preserveMessage=false,refresh=false,todayReturn,
  if(changingView&&view!=='jobs')rememberCollectionScroll();
  if(refresh||view==='today'||view==='overview'){
   const origin=sidebarNav.contains(document.activeElement)?document.activeElement:null;
-  const controls=[...document.querySelectorAll('input,textarea,select,button')].map(control=>[control,control.disabled]);
-  busy=true;controls.forEach(([control])=>{control.disabled=true;});
+  const unlock=lockControls(document);
   try{await load(todayReturn);}catch(error){message(t('Ansicht konnte nicht aktualisiert werden. Eingaben bleiben erhalten: ')+error.message);return;}
   finally{
-   busy=false;controls.forEach(([control,disabled])=>{control.disabled=disabled;});
+   unlock();
    if(origin&&document.activeElement===document.body)origin.focus({preventScroll:true});
   }
  }
@@ -3524,10 +3932,11 @@ async function switchView(view,{preserveMessage=false,refresh=false,todayReturn,
  }
  if(changingView&&view!=='jobs'){clearSelectionConfirmation();detailTaskJobId=null;}
  if(changingView&&view==='proposals')renderProposals();
- if(view!=='new'&&tableQueue){endTable();resetManualForm();}
+ if(view!=='new'&&(tableQueue||manualSaveUncertain)){endTable();resetManualForm();}
  dirty=false;if(selected)renderDetail();if(view==='snippets')restoreSnippetEditor();
  for(const name of ['today','jobs','proposals','new','backup','snippets','overview']){$(name+'-view').hidden=name!==view;$(name+'-tab').setAttribute('aria-pressed',String(name===view));}
- syncCollectionAddress();
+ if(changingView)forgetGivenUp();
+ syncCollectionAddress();keepOpenCopy();
  if(!preserveMessage)message('');
  if(changingView)restoreDocumentScroll(enterList?collectionScrollTop:0);
  finishMobileNavigation(view);
@@ -3645,6 +4054,8 @@ function finderActions(){
  return actions;
 }
 window.CockpitFinder?.install({getJobs:()=>state.jobs,getActions:finderActions,
+ searchTexts:query=>CockpitCollection.select(state.jobs,{query,filters:[],searchFields}).jobs,
+ openTexts:query=>openDashboardCollection('search',query),
  canOpen:()=>!busy&&!document.querySelector('dialog[open]')&&!document.body.dataset.startup,openView:openFinderDestination,openJob:openFinderJob});
 
 // The agenda uses exactly the personal editor's version and receipt contract.
@@ -3690,6 +4101,10 @@ function renderPlanNotice(focus=false){
    host.append(next);
   }
  }
+ // A prepared note or date belongs to the day it was shown on.
+ if(notice.retry&&!workspace?.changed&&notice.day===collectionCalendarDay()&&job?.personal_version===notice.version){
+  host.append(dashboardButton(t('Erneut versuchen'),()=>savePlanChange(job,notice.after,notice.success,notice.undone)));
+ }
  if(!notice.check)host.append(dashboardButton(t('Schließen'),()=>{
   if(busy)return;planNotice=null;renderPlanNotice();focusFinderTarget($('today-title'));
  },'plan-notice-close'));
@@ -3700,11 +4115,11 @@ async function savePlanChange(job,after,success,undone=false){
  const current=state.jobs.find(item=>item.id===job.id);
  if(current?.personal_version!==job.personal_version){message(t('Der Plan hat sich geändert. Bitte aktualisieren.'));return;}
  const notice={id:job.id,version:job.personal_version,name:job.research.title+' · '+job.research.employer,
-  before:job.personal,after,success,undone,text:t('Plan wird gespeichert …')};
+  before:job.personal,after,success,undone,day:collectionCalendarDay(),text:t('Plan wird gespeichert …')};
  busy=true;planNotice=notice;
  renderPlanNotice();
  try{
-  const result=await requestPersonal(job.id,notice.version,after,undone?{}:{plan_day:collectionCalendarDay()});
+  const result=await requestPersonal(job.id,notice.version,after,undone?{}:{plan_day:notice.day});
   Object.assign(current,confirmedPersonal(current,result,after));
   notice.undo=!undone;notice.text=success;
   try{await reloadAfterWrite(job.id);}catch(error){
@@ -3717,7 +4132,7 @@ async function savePlanChange(job,after,success,undone=false){
    unconfirmedPersonal.add(job.id);notice.check=true;
    notice.text=error.status===409?t('Der Plan hat sich inzwischen geändert.'):t('Speichern nicht bestätigt. Bitte erst den Stand prüfen.');
    renderList();renderToday();if(selected===job.id)renderDetail();
-  }else notice.text=t('Plan nicht gespeichert. ')+error.message;
+  }else{notice.text=t('Plan nicht gespeichert. ')+error.message;notice.retry=!error.details?.calendar_today;}
  }finally{busy=false;renderPlanNotice(true);}
 }
 function planDialog(job,move=false){
@@ -4274,15 +4689,19 @@ function endTable(){
 function tableSummary(){
  return t`Angelegt: ${tableQueue.saved} · Übersprungen: ${tableQueue.skipped}`;
 }
-function showTableRow(receipt=''){
- resetManualForm();
- const entry=tableQueue.rows[0];
- for(const [key,value] of Object.entries(entry.fields)){
+function fillCaptureForm(values){
+ for(const [key,value] of Object.entries(values)){
   const field=manualForm.elements.namedItem(key);
-  field.value=value;
+  if(!field)continue;
+  CockpitWriting.setText(field,value);
   const section=field.closest('details');
   if(section)section.open=true;
  }
+}
+function showTableRow(receipt=''){
+ resetManualForm();
+ const entry=tableQueue.rows[0];
+ fillCaptureForm(entry.fields);
  $('table-progress').hidden=false;
  $('table-skip').hidden=false;
  $('cancel-manual').textContent=t('Tabelle beenden');
@@ -4337,7 +4756,7 @@ function syncCaptureFields(){
 $('use-listing-link').addEventListener('click',()=>{
  const {url,deadline_source_url}=manualForm.elements;
  if(!deadline_source_url.value&&url.value&&url.validity.valid){
-  deadline_source_url.value=url.value;
+  CockpitWriting.setText(deadline_source_url,url.value);
   markManualEdit();
   deadline_source_url.focus();
  }
@@ -4387,8 +4806,7 @@ function manualUncertaintyMessage(){
  return t('Speichern nicht bestätigt. Die Stelle kann bereits gespeichert sein. Prüfe den Stand direkt hier. Deine Eingaben bleiben erhalten.');
 }
 function setManualStatus(text='',kind=''){
- manualStatus.textContent=text;
- manualStatus.dataset.kind=kind;
+ showStatus(manualStatus,text,kind);
 }
 function resetManualWarning(){
  manualConfirmed=[];
@@ -4400,6 +4818,8 @@ function resetManualWarning(){
 }
 function resetManualForm(){
  manualForm.reset();
+ // The next job starts without a past, even with the same text in a field.
+ for(const input of manualForm.querySelectorAll('[data-text-limit]'))CockpitWriting.setText(input,input.value);
  syncCaptureFields();
  for(const option of manualSections){
   option.section.open=false;
@@ -4472,9 +4892,13 @@ function personalCaptureAction(job,fields){
   if(omitted.length&&!window.confirm(t`Ohne diese Angaben zum Editor wechseln? Sie gehen beim Wechsel verloren: ${omitted.map(key=>labels[key]).join(' · ')}`))return;
   const edits=Object.fromEntries(Object.entries(selected).filter(([key,value])=>value!==fresh.personal[key]));
   if(!mayEndTableForEditor())return;
-  await openExistingJob(fresh.id);
+  await moveOpenInput(async()=>{
+   await openExistingJob(fresh.id);
+   // A saved value chosen by mistake can be undone here, too.
+   if(keys.length)
+    personalEditors.get($('detail').querySelector('form')).restore(selected,Object.hasOwn(selected,'notes')?'notes':'application',null,local);
+  });
   if(!Object.keys(edits).length)return;
-  personalEditors.get($('detail').querySelector('form')).restore(edits,Object.hasOwn(edits,'notes')?'notes':'application');
   message(t('Auswahl in den persönlichen Editor übernommen. Noch nicht gespeichert.'),'status');
  },'match-personal');
 }
@@ -4516,6 +4940,7 @@ async function prepareCaptureCorrection(match,fields,patch,origin){
   const updated=state.jobs.find(row=>row.id===id);
   const remaining=remainingCaptureFields(fields,updated);
   dirty=!!remaining.length||!!tableQueue;
+  scheduleOpenCopy();
   resetManualWarning();
   const panel=$('duplicate-warning');
   panel.hidden=false;
@@ -4618,13 +5043,19 @@ $('manual-check').addEventListener('click',async()=>{
   if(unfinishedDates().length)throw Error(t('Bitte angefangene Datumsangaben vervollständigen oder leeren.'));
   const current=Object.fromEntries(new FormData(manualForm));
   const {edits,differences}=CockpitPersonal.reconcileCapture(manualSubmitted,current,job);
-  if(differences.length){
+  // Only later personal edits can continue in the editor. With more rows
+  // waiting, the person may decide to stay in the table instead.
+  if(differences.length||Object.keys(edits).length&&!mayEndTableForEditor()){
    setManualStatus(t('Die Stelle existiert. Deine Eingaben weichen vom gespeicherten Stand ab. Änderungen im Formular sind nicht übernommen.'),'warning');
    for(const {key,stored} of [...differences,...Object.keys(edits).map(key=>({key,stored:job.personal[key]}))]){
     const line=el('div');
     line.append(el('strong',(personalLabels[key]||labels[key])+t(' · gespeichert ')),researchViews.value(key,stored));
     panel.append(line);
    }
+   // The job exists. The other pasted rows must not depend on this comparison.
+   if(tableQueue?.rows.length>1)panel.append(dashboardButton(t('Gespeicherten Stand behalten und weiter'),()=>{
+    if(!busy&&window.confirm(t('Deine abweichenden Eingaben zu dieser Zeile verwerfen? Die gespeicherte Stelle bleibt erhalten.')))advanceTable(true);
+   }));
    panel.append(dashboardButton(t('Gespeicherte Stelle öffnen'),()=>openDuplicate(job.id)));
    revealInView($('manual-recovery'));
    return;
@@ -4635,19 +5066,21 @@ $('manual-check').addEventListener('click',async()=>{
  if(!recovered)return;
  const {job,edits}=recovered;
  const fromTable=!!tableQueue;
- if(Object.keys(edits).length&&!mayEndTableForEditor())return;
  if(!Object.keys(edits).length&&advanceTable(true))return;
- dirty=false;detailOrigin=null;selected=job.id;resetManualForm();
- await switchView('jobs',{preserveMessage:fromTable});renderList();renderDetail();revealDetail();
+ await moveOpenInput(async()=>{
+  dirty=false;detailOrigin=null;selected=job.id;resetManualForm();
+  await switchView('jobs',{preserveMessage:fromTable});renderList();renderDetail();revealDetail();
+  if(Object.keys(edits).length)
+   personalEditors.get($('detail').querySelector('form')).restore(edits,Object.hasOwn(edits,'notes')?'notes':'application');
+ });
  if(Object.keys(edits).length){
-  personalEditors.get($('detail').querySelector('form')).restore(edits,Object.hasOwn(edits,'notes')?'notes':'application');
   message(t('Stelle bestätigt. Spätere Änderungen stehen im Editor und sind noch nicht gespeichert.'));
  }else if(!fromTable)message(t('Stelle bestätigt. Alle Eingaben sind gespeichert.'),'status');
 });
 function markManualEdit(event){
  if(event?.target?.closest('#duplicate-warning'))return;
  syncCaptureFields();
- dirty=true;
+ dirty=true;scheduleOpenCopy();
  resetManualWarning();
  $('manual-differences').replaceChildren();
  if(manualSaveUncertain)setManualStatus(manualUncertaintyMessage(),'warning');
@@ -4682,12 +5115,13 @@ manualForm.addEventListener('submit',async event=>{
  if(manualConfirmed.length&&!window.confirm(t('Eine zusätzliche, unabhängige Stelle anlegen? Die bestehende Stelle bleibt unverändert.')))return;
  const fields=Object.fromEntries(new FormData(manualForm));
  const controls=[...manualForm.querySelectorAll('input,textarea,select,button')],disabled=controls.map(control=>control.disabled);
+ const trigger=document.activeElement;let writing=null;
  busy=true;controls.forEach(control=>{control.disabled=true;});
  setManualStatus(t('Stelle wird angelegt …'));
  let created=false,loaded=false;
  try{
   manualId??=newLocalId('LOCAL');
-  manualSubmitted=fields;
+  manualSubmitted=fields;keepSentCopy();
   const result=await api('/api/manual',{language:language.code,local_id:manualId,fields,confirmed_duplicates:manualConfirmed.map(item=>item.id),
    confirmed_versions:comparisonVersions(manualConfirmed)});
   if(result?.created!==true||result.id!==manualId||state.jobs.some(job=>job.id===result.id)){
@@ -4700,7 +5134,7 @@ manualForm.addEventListener('submit',async event=>{
    loaded=true;
    message(t('Stelle angelegt.'),'status');
   }catch(error){
-   const status=t`Stelle ${result.id} wurde gespeichert. Nur die Liste konnte nicht aktualisiert werden: ${error.message}. Nicht erneut anlegen; über „Heute“ den Stand neu laden.`;
+   const status=t`Stelle ${result.id} wurde gespeichert. Nur die Liste konnte nicht aktualisiert werden: ${error.message.replace(/\.$/,'')}. Nicht erneut anlegen; über „Heute“ den Stand neu laden.`;
    if(tableQueue){
     dirty=true;manualSaveUncertain=true;manualReceiptReceived=true;
     $('manual-recovery').hidden=false;
@@ -4713,8 +5147,9 @@ manualForm.addEventListener('submit',async event=>{
    manualConfirmed=await verifiedMatches(matches);
    showCaptureMatches(matches,fields);
   }else if(definiteWriteRejection(error)&&error.status!==409){
-   setManualStatus(error.message,'warning');
-   manualStatus.tabIndex=-1;focusFinderTarget(manualStatus);
+   setManualStatus(t('Nicht gespeichert. Eigene Eingabe bleibt erhalten. ')+error.message,'warning');
+   if(trigger?.matches('input,textarea')){writing=trigger;revealInView(manualStatus);}
+   else{manualStatus.tabIndex=-1;focusFinderTarget(manualStatus);}
   }else{
    manualSaveUncertain=true;
    resetManualWarning();setManualStatus(manualUncertaintyMessage(),'warning');
@@ -4723,8 +5158,9 @@ manualForm.addEventListener('submit',async event=>{
  }finally{
   busy=false;controls.forEach((control,index)=>{control.disabled=disabled[index];});
   $('create-manual').disabled=manualSaveUncertain;
-  syncManualCopy();
+  syncManualCopy();keepOpenCopy();
   if(manualSaveUncertain)focusFinderTarget($('manual-check'));
+  else if(writing)returnFocus(writing);
   if(created&&loaded&&!advanceTable(true)){
    await switchView('jobs',{preserveMessage:true});renderList();renderDetail();revealDetail();
   }
@@ -4820,7 +5256,7 @@ $('filter-toggle').addEventListener('click',()=>{
  else $('location-filter-trigger').focus({preventScroll:true});
 });
 $('filter-panel').addEventListener('keydown',event=>{
- if(event.key!=='Escape')return;
+ if(event.key!=='Escape'||event.isComposing)return;
  event.preventDefault();
  if(openFacetPicker)closeFacetPicker({restoreFocus:true});
  else {$('filter-toggle').click();$('filter-toggle').focus();}
@@ -5038,7 +5474,7 @@ async function previewIntake(){
   focus='intake-preview-title';
  }catch(error){
   if(revision===intake.revision){
-   const reason=reading||error.details?.error?error.message:t('Vorschau konnte nicht geladen werden. Versuche es erneut.');
+   const reason=reading||error.beforeWrite||error.details?.error?error.message:t('Vorschau konnte nicht geladen werden. Versuche es erneut.');
    intakeStatus(reason,'warning');
   }
  }finally{
@@ -5070,7 +5506,7 @@ function inspectIntakeQueue(attempt,snapshot){
 }
 function reportIntakeReceipt(attempt,ids){
  if(attempt.revision===intake.revision){
-  if(attempt.mode==='paste')$('intake-paste-text').value='';
+  if(attempt.mode==='paste')CockpitWriting.setText($('intake-paste-text'),'');
   else $('proposal-file').value='';
  }
  intake.recovery=null;
@@ -5200,8 +5636,10 @@ $('intake-review-button').addEventListener('click',()=>{
  revealInView(next,{block:'start'});
 });
 updateIntakeControls();
+// The move dialog enables its button once the date really differs.
+const reminderChanged=()=>$('finish-plan').open&&!$('move-reminder').hidden&&!$('finish-confirm').disabled;
 window.addEventListener('beforeunload',e=>{
- if(dirty||tableQueue||$('table-text').value||$('intake-paste-text').value.trim()||intake.activity==='stage'||intake.recovery){
+ if(dirty||reminderChanged()||tableQueue||$('table-text').value||$('intake-paste-text').value.trim()||intake.activity==='stage'||intake.recovery){
   e.preventDefault();
   e.returnValue='';
  }
@@ -5357,15 +5795,24 @@ $('restore-file').addEventListener('change',async event=>{
   showRestoredCopy(result,restored);
   message(t('Sicherung als neue Kopie wiederhergestellt. Aktiver Arbeitsbestand unverändert.'),'status');
  }catch(error){
-  result.replaceChildren(el('p',t('Wiederherstellung nicht bestätigt. ')+error.message),el('p',t('Eine neue Kopie kann bereits im Datenordner neben der aktiven Arbeitsdatei liegen. Prüfe den Ordner vor einem erneuten Versuch.')));
+  // The server refuses a session before it reads the file. No copy exists then.
+  const refused=error.beforeWrite===true||error.status===403;
+  result.replaceChildren(el('p',t('Wiederherstellung nicht bestätigt. ')+error.message));
+  if(!refused)result.append(el('p',t('Eine neue Kopie kann bereits im Datenordner neben der aktiven Arbeitsdatei liegen. Prüfe den Ordner vor einem erneuten Versuch.')));
   message(t('Wiederherstellung nicht bestätigt.'));
  }finally{busy=false;input.disabled=false;input.value='';}
 });
 
 // Personal snippet library. No implicit insert, draft replacement, or research import.
 let snippetBase=null,creationId=null,pendingSnippet=null;
+// What was last sent and has not been confirmed or refused.
+let sentSnippet=null;
+// Text fields change stored line breaks. A part that still shows the stored
+// text keeps its stored form.
 function snippetInput(){
- return {title:$('snippet-title').value,body:$('snippet-body').value};
+ const title=$('snippet-title').value,body=$('snippet-body').value;
+ return {title:title===snippetBase?.title.replace(/[\r\n]/g,'')?snippetBase.title:title,
+  body:body===snippetBase?.body.replace(/\r\n?/g,'\n')?snippetBase.body:body};
 }
 function normalizedSnippet({title,body}){
  // Match Python str.strip on the title. The body is always literal text.
@@ -5439,15 +5886,17 @@ function renderSnippetList(){
   empty.append(el('p',library.length?t('Ändere oder leere die Suche.'):t('Gespeicherte Bausteine kannst du direkt im Anschreiben einfügen.')));
   fragment.append(empty);
  }
+ const focused=area.contains(document.activeElement)?document.activeElement.dataset.snippetId:null;
  area.replaceChildren(fragment);syncSnippetTools();
+ if(focused)[...area.querySelectorAll('button')].find(button=>button.dataset.snippetId===focused)?.focus({preventScroll:true});
 }
 $('snippet-search').addEventListener('input',renderSnippetList);
 $('variant-snippet').addEventListener('click',()=>{
  if(busy||!snippetBase||pendingSnippet)return;
  const suffix=t(' (Variante)'),title=$('snippet-title').value,body=$('snippet-body').value;
  editSnippet(null,{open:true});
- const trimmed=Array.from(title).slice(0,120-Array.from(suffix).length).join('');
- $('snippet-title').value=trimmed.trimEnd()+suffix;$('snippet-body').value=body;
+ const named=title.trimEnd()+suffix;
+ fillSnippet({title:language.withinTextLimit(named,120)?named:title,body});
  $('snippet-body').dispatchEvent(new Event('input',{bubbles:true}));
  $('snippet-editor-title').textContent=t('Neue Variante');
  revealSnippetEditor();
@@ -5457,21 +5906,65 @@ function snippetUncertaintyMessage(){
  return (pendingSnippet.submitted?t('Speichern nicht bestätigt. Der Baustein kann bereits gespeichert sein.'):t('Inzwischen hat sich die gespeicherte Version geändert.'))+
   t(' Beim Prüfen bleiben deine Eingaben erhalten.');
 }
+// The browser's own “save page” dialog never helps in an editor. A saved table
+// row moves the focus off the fields, so repeating the shortcut cannot create
+// the next row unseen.
+function saveOnShortcut(form){
+ form.addEventListener('keydown',event=>{
+  if(!(event.metaKey||event.ctrlKey)||event.key.toLowerCase()!=='s'||event.altKey||event.shiftKey||event.isComposing)return;
+  event.preventDefault();
+  if(!busy&&!event.repeat&&event.target.matches('input,textarea,select'))form.requestSubmit();
+ });
+}
+saveOnShortcut($('snippet-form'));
+saveOnShortcut(manualForm);
+// These fields are emptied and filled again for the next snippet, job or paste.
+for(const input of document.querySelectorAll('[data-text-limit],#intake-paste-text,#table-text'))CockpitWriting.ownHistory(input);
+// Keep a passage of the open letter. The letter itself stays as it is.
+const unclearPassages=new Map();
+async function savePassage(passage){
+ if(busy)return {problem:''};
+ const {title,body}=normalizedSnippet(passage);
+ // A second try keeps the ID, so it cannot add the passage twice.
+ const id=unclearPassages.get(body)??newLocalId('TEXT'),unlock=lockControls($('detail'));
+ const stored=item=>item?.id===id&&knownVersion(item.version)&&typeof item.title==='string'&&typeof item.body==='string';
+ try{
+  let snippet=null;
+  try{snippet=await api('/api/snippets',{id,version:0,title,body});}
+  catch(error){
+   // A refused second try says nothing about the first one.
+   if(definiteWriteRejection(error)&&error.status!==409)return {problem:t('Nicht gespeichert. ')+error.message};
+  }
+  unclearPassages.set(body,id);
+  // Without a usable reply, look for the snippet itself.
+  if(!stored(snippet)||snippet.version!==1||snippet.title!==title||snippet.body!==body)
+   snippet=await api('/api/state').then(saved=>saved.snippets?.find(stored),()=>null);
+  if(snippet)unclearPassages.delete(body);
+  // Found with other words, it was saved and then changed elsewhere.
+  if(snippet?.body!==body)return {problem:t('Speichern nicht bestätigt. Versuche es erneut. Ein doppelter Baustein entsteht dabei nicht.')};
+  state.snippets=[...(state.snippets||[]).filter(item=>item.id!==id),snippet];
+  renderSnippetList();
+  return {snippet};
+ }finally{unlock();}
+}
 function restoreSnippetSaveButton(){document.querySelector('#snippet-form button[type=submit]').disabled=!!pendingSnippet;syncSnippetTools();}
 function revealSnippetEditor(){const title=$('snippet-title');title.focus({preventScroll:true});revealInView(title,{block:'center'});}
+function fillSnippet({title,body}){
+ CockpitWriting.setText($('snippet-title'),title);CockpitWriting.setText($('snippet-body'),body);
+}
 function editSnippet(id,{open=Boolean(id)}={}){
  const item=(state.snippets||[]).find(x=>x.id===id);
  // Leaving via mayLeave explicitly discards the buffer, never the pending ID check.
  if(pendingSnippet){pendingSnippet.detached=true;pendingSnippet.submitted=null;}
- snippetBase=item||null;creationId=null;
+ snippetBase=item||null;creationId=sentSnippet=null;
  $('snippet-editor').hidden=!open;
- $('snippet-title').value=item?.title||'';
- $('snippet-body').value=item?.body||'';
+ fillSnippet({title:item?.title||'',body:item?.body||''});
  $('snippet-copy-feedback').textContent='';
  $('snippet-editor-title').textContent=item?t('Baustein bearbeiten'):t('Neuer Baustein');
- $('snippet-saved').textContent=pendingSnippet?snippetUncertaintyMessage():'';
+ setSnippetStatus(pendingSnippet?snippetUncertaintyMessage():'',pendingSnippet?'error':'');
  restoreSnippetSaveButton();
 }
+function setSnippetStatus(text,kind){showStatus($('snippet-saved'),text,kind);}
 function restoreSnippetEditor(){
  editSnippet(snippetBase?.id);
 }
@@ -5486,22 +5979,25 @@ $('cancel-snippet').addEventListener('click',()=>{
  revealInView(next);
 });
 for(const id of ['snippet-title','snippet-body'])$(id).addEventListener('input',()=>{
- dirty=true;
+ const {title,body}=snippetInput();
+ dirty=!!pendingSnippet||title!==(snippetBase?.title??'')||body!==(snippetBase?.body??'');
  if(id==='snippet-body')$('snippet-copy-feedback').textContent='';
- $('snippet-saved').textContent=pendingSnippet?snippetUncertaintyMessage():t('Ungespeichert');
- syncSnippetTools();
+ setSnippetStatus(pendingSnippet?snippetUncertaintyMessage():dirty?t('Ungespeichert'):'',pendingSnippet?'error':'');
+ syncSnippetTools();scheduleOpenCopy();
 });
-function setSnippetEditor(saved,values,feedback){
+function setSnippetEditor(saved,values,feedback,chosen=[]){
+ const undone=chosen.filter(key=>values[key]===saved[key]).map(key=>({title:t('Titel'),body:t('Text')})[key]);
  if(!snippetBase)$('snippet-search').value='';
- snippetBase=saved;creationId=null;
- if($('snippet-title').value!==values.title)$('snippet-title').value=values.title;
+ snippetBase=saved;creationId=sentSnippet=null;
+ if($('snippet-title').value!==values.title)CockpitWriting.setText($('snippet-title'),values.title,{wayBack:chosen.includes('title')});
  if($('snippet-body').value!==values.body){
-  $('snippet-body').value=values.body;
+  CockpitWriting.setText($('snippet-body'),values.body,{wayBack:chosen.includes('body')});
   $('snippet-copy-feedback').textContent='';
  }
  dirty=values.title!==saved.title||values.body!==saved.body;
  $('snippet-editor-title').textContent=t('Baustein bearbeiten');
- $('snippet-saved').textContent=feedback+t(' · Version ')+saved.version+(dirty?t(' · Eigene Änderungen noch nicht gespeichert.'):'');
+ setSnippetStatus(feedback+t(' · Version ')+saved.version+(dirty?t(' · Eigene Änderungen noch nicht gespeichert.'):'')+
+  (undone.length?' · '+t('Rückgängig holt deine Eingabe zurück: ')+undone.join(', ')+'.':''));
  renderSnippetList();
 }
 async function checkSnippet(){
@@ -5515,14 +6011,14 @@ async function checkSnippet(){
   installState(snapshot);
   const notice=saved?t('Baustein „')+saved.title+t('“ · Version ')+saved.version+t(' liegt vor.'):
    t('Kein Baustein mit dieser ID gefunden. Du kannst erneut speichern.');
-  pendingSnippet=null;
+  pendingSnippet=sentSnippet=null;
   if(detached&&!dirty)restoreSnippetEditor();
-  $('snippet-saved').textContent=notice+(dirty?t(' Eingaben noch nicht gespeichert.'):'');
+  setSnippetStatus(notice+(dirty?t(' Eingaben noch nicht gespeichert.'):''));
   message($('snippet-editor').hidden?notice:'','status');
   return;
  }
  const local=normalizedSnippet(snippetInput()),base=snippetBase?normalizedSnippet(snippetBase):{title:'',body:''};
- const {values,conflicts}=CockpitPersonal.reconcile(base,local,saved,saved.version>version?submitted:null);
+ const {values,conflicts}=CockpitPersonal.reconcile(base,local,saved,saved.version>version?submitted:null,saved.version-version);
  if(conflicts.length){
   const context={caption:t('Textbaustein · ')+saved.title,version:saved.version};
   const choices=await CockpitPersonal.chooseConflicts(context,conflicts,{title:t('Titel'),body:t('Text')},local,saved);
@@ -5531,7 +6027,7 @@ async function checkSnippet(){
  }
  installState(snapshot);
  pendingSnippet=null;
- setSnippetEditor(saved,values,t('Gespeicherten Stand geprüft'));
+ setSnippetEditor(saved,values,t('Gespeicherten Stand geprüft'),conflicts);
  message('');
 }
 $('refresh-snippets').addEventListener('click',async()=>{
@@ -5548,10 +6044,10 @@ $('refresh-snippets').addEventListener('click',async()=>{
   }
  }catch(error){
   const text=(verifying?t('Stand noch nicht bestätigt. '):t('Neu laden fehlgeschlagen. '))+error.message+t(' Eingaben bleiben erhalten.');
-  if(verifying)$('snippet-saved').textContent=text;
+  if(verifying)setSnippetStatus(text,'error');
   message(verifying&&!$('snippet-editor').hidden?'':text);
  }finally{
-  busy=false;controls.forEach(control=>{control.disabled=false;});restoreSnippetSaveButton();
+  busy=false;controls.forEach(control=>{control.disabled=false;});restoreSnippetSaveButton();keepOpenCopy();
   if(verifying&&!$('snippet-editor').hidden){
    const next=pendingSnippet?$('refresh-snippets'):$('snippet-form').querySelector('[type=submit]');
    next.focus({preventScroll:true});revealInView(next);
@@ -5564,24 +6060,31 @@ $('snippet-form').addEventListener('submit',async event=>{
  if(pendingSnippet){message(snippetUncertaintyMessage());return;}
  const id=snippetBase?.id??(creationId??=newLocalId('TEXT')),version=snippetBase?.version??0;
  const submitted={id,version,...snippetInput()},expected=normalizedSnippet(submitted);
- const controls=[...$('snippet-form').querySelectorAll('input,textarea,button')];
+ const controls=[...$('snippet-form').querySelectorAll('input,textarea,button')],trigger=document.activeElement;
  busy=true;controls.forEach(control=>{control.disabled=true;});
+ sentSnippet=expected;keepSentCopy();
+ let moved=false;
  try{
-  const result=await api('/api/snippets',submitted);
+  // Showing the reply rebuilds the list. Someone may have moved there by now.
+  const result=await api('/api/snippets',submitted).finally(()=>{moved=![document.body,trigger].includes(document.activeElement);});
   if(result?.id!==id||result.version!==version+1||result.title!==expected.title||result.body!==expected.body){
    throw Error(t('Die Antwort enthält keine gültige Speicherbestätigung.'));
   }
   state.snippets=[...(state.snippets||[]).filter(item=>item.id!==id),result];
   setSnippetEditor(result,expected,t('Lokal gespeichert'));
+  // The reply is fresh for this snippet only, not for anything else.
+  if(givenUp?.entry.form==='snippet'&&givenUp.entry.id===id&&entrySettled(givenUp.entry))forgetGivenUp();
   message('');
  }catch(error){
   const rejected=definiteWriteRejection(error);
-  if(!rejected||error.status===409)pendingSnippet={id,version,submitted:rejected?null:expected};
-  $('snippet-saved').textContent=pendingSnippet?snippetUncertaintyMessage():t('Nicht gespeichert. Eigene Eingabe bleibt erhalten. ')+error.message;
-  message('');
+  if(rejected)sentSnippet=null;
+  if(!rejected||error.status===409)pendingSnippet={id,version,submitted:sentSnippet};
+  setSnippetStatus(pendingSnippet?snippetUncertaintyMessage():t('Nicht gespeichert. Eigene Eingabe bleibt erhalten. ')+error.message,'error');
+  message('');revealInView($('snippet-saved'));
  }finally{
-  busy=false;controls.forEach(control=>{control.disabled=false;});restoreSnippetSaveButton();
-  if(pendingSnippet)$('refresh-snippets').focus({preventScroll:true});
+  busy=false;controls.forEach(control=>{control.disabled=false;});restoreSnippetSaveButton();keepOpenCopy();
+  if(!moved&&pendingSnippet)$('refresh-snippets').focus({preventScroll:true});
+  else if(!moved)returnFocus(trigger);
  }
 });
 

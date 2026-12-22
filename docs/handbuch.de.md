@@ -44,7 +44,7 @@ Unter **Stellen** durchsucht die Suche auch deine Notizen. Kombiniere bei Bedarf
 - **Sichtung fortsetzen** unter **Heute** bringt dich zur letzten Auswahl zurück. Dein Browser kann Suchbegriffe, Filter und die Leseposition speichern. Mit dem × bei dieser Auswahl entfernst du die gespeicherte Position.
 - Falls eine [Prüfliste](datenformate.de.md#lokale-prüfliste) oder [Empfehlungen](datenformate.de.md#lokale-empfehlungen) hinterlegt sind, siehst du zusätzliche Filter. Ein Stern öffnet den Hinweis und die Quellen. Du entscheidest selbst, ob du die Stelle merken möchtest.
 
-Mit **Strg+K** oder **⌘+K** öffnest du die Schnellsuche. Dort kannst du auch nach einer Aktion wie „Stelle hinzufügen“ suchen.
+Mit **Strg+K** oder **⌘+K** öffnest du die Schnellsuche. Gib etwa „Teilzeit“ ein. Gibt es weitere Treffer, wähle **In Stellentexten und Notizen suchen**. Bei einem Treffer in den Notizen öffnet sich die Stelle dort. Anschreiben bleiben von der Suche ausgenommen. Du kannst auch nach einer Aktion wie „Stelle hinzufügen“ suchen.
 
 ## Termine und Bewerbungsstand
 
@@ -59,7 +59,13 @@ Unter **Bewerbungsstand → Nach Bewerbungsdatum** findest du mit **Ohne Datum z
 
 ## Schreiben und speichern
 
-Öffne eine Stelle und wähle **Anschreiben**. Setze die Schreibmarke an die gewünschte Stelle. Über **Markierte Notiz einfügen** übernimmst du einen Ausschnitt aus den eingeblendeten Notizen. Wiederkehrende Absätze kannst du unter **Textbausteine** ablegen und später einfügen. Änderungen am Baustein verändern bereits eingefügte Texte nicht.
+Öffne eine Stelle und wähle **Anschreiben**. Setze die Schreibmarke an die gewünschte Stelle oder markiere Text, den du ersetzen möchtest.
+
+- **Eine Notiz übernehmen.** Markiere einen Ausschnitt in den eingeblendeten Notizen und wähle **Markierte Notiz einfügen**.
+- **Ein früheres Anschreiben verwenden.** Öffne **Textbaustein einfügen** oder **Früheres Anschreiben einfügen**. Wähle unter **Frühere Anschreiben** eine Vorlage, prüfe die Vorschau und füge den Text ein. Kontrolliere vor dem Versand besonders Firmennamen und Anrede.
+- **Einen Absatz wiederverwenden.** Markiere ihn im Anschreiben und wähle **Auswahl als neuen Baustein speichern**. Du kannst Bausteine nach Titel und Inhalt suchen. Spätere Änderungen am Baustein lassen eingefügte Texte unverändert.
+
+Mit **Strg+Z** oder **⌘+Z** nimmst du einen Schreibschritt zurück. Notizen und Anschreiben haben je einen eigenen Verlauf, solange der Editor offen ist.
 
 **Speichern**, **Strg+S** oder **⌘+S** speichert deine persönlichen Änderungen an dieser Stelle zusammen. Warte auf die Bestätigung. Unter **Heute → Weiterschreiben** kannst du den gespeicherten Entwurf fortsetzen. Den Versand erledigst du selbst.
 
@@ -77,7 +83,11 @@ Unter **Recherche** kannst du Vorschläge im [CSV- oder JSON-Format](datenformat
 2. Wenn angeboten, wähle **Eingabekopie herunterladen**. Die Datei enthält deine unverschlüsselten Eingaben. Bewahre sie privat auf. Du kannst daraus Text von Hand zurückkopieren.
 3. Wähle **Gespeicherten Stand prüfen**, sofern verfügbar. Vergleiche die gespeicherten Angaben mit deinen Eingaben, bevor du etwas erneut speicherst oder anlegst.
 
-Der Browser kann persönliche Eingaben vorübergehend im Tab aufbewahren. Nach dem Schließen oder einem Absturz ist die Wiederherstellung nicht garantiert. Nutze auf einem geteilten Rechner ein eigenes geschütztes Benutzerkonto.
+**Zwei Fassungen desselben Textes?** Vergleiche beide. Bei Notizen, Anschreiben oder Bausteinen kannst du je nach Änderung **Beides behalten** wählen. Prüfe den zusammengefügten Text vor dem Speichern.
+
+**Seite neu geladen oder Tab abgestürzt?** Wenn eine Kopie angeboten wird, wähle **Im Editor wiederherstellen**. Prüfe die letzten Wörter und speichere den Text. Bei einer eingefügten Tabelle kann der Browser nur die gerade bearbeitete Zeile zurückholen.
+
+Der Browser legt offene Eingaben vorübergehend und unverschlüsselt im Tab ab. Nach dem Schließen des Tabs oder bei blockiertem Browserspeicher können sie fehlen. Speichere regelmäßig und nutze auf einem geteilten Rechner ein eigenes geschütztes Benutzerkonto.
 
 ## Sicherung und Umzug
 

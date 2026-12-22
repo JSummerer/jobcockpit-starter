@@ -34,9 +34,9 @@ TEST_FILES = (
     'tests/collection_demo.py', 'tests/product_fixture.py', 'tests/sample_jobs.py', 'tests/test_sample_jobs.py',
     'tests/collection_place.cjs', 'tests/personal_rules.cjs', 'tests/capture_rules.cjs', 'tests/planning.cjs',
     'tests/research_rules.cjs', 'tests/ui_dependencies.cjs', 'tests/catalog_selection_dom.cjs',
-    'tests/date_fields_dom.cjs', 'tests/personal_workspace_dom.cjs',
+    'tests/date_fields_dom.cjs', 'tests/editing_dom.cjs', 'tests/personal_workspace_dom.cjs',
     'tests/browser_zoom.cjs', 'tests/product_browser.cjs', 'tests/applications_browser.cjs', 'tests/handoff_browser.cjs',
-    'tests/writing_browser.cjs', 'tests/workspace_state_dom.cjs',
+    'tests/editing_browser.cjs', 'tests/writing_browser.cjs', 'tests/workspace_state_dom.cjs',
     'tests/language_dom.cjs', 'tests/diagnostics_dom.cjs', 'tests/international_browser.cjs', 'tests/table_browser.cjs',
 )
 
