@@ -90,3 +90,16 @@ test('A proposal receipt has to identify the decision, ID, base and new version'
   }
   assert.equal(research.receiptMatches(proposal,false,receipt),false);
 });
+
+test('Undoing a correction after a lost reply is an edit, even if someone else saved in between',()=>{
+ const fields=['title','location'],first={title:'Tester',location:'Mainz'};
+ const sent={title:'Coder',location:'Mainz'},undone={...first};
+ // Our correction landed, then another tab changed the location.
+ const ours=research.correctionEdits(first,undone,{title:'Coder',location:'Berlin'},fields,false,sent);
+ assert.deepEqual(ours,{patch:{title:'Tester'},conflicts:[],mine:{},theirs:{}});
+ // Someone else replaced the sent title as well. That needs a decision.
+ const theirs=research.correctionEdits(first,undone,{title:'Lead',location:'Mainz'},fields,false,sent);
+ assert.deepEqual(theirs.conflicts,['title']);
+ // The correction never arrived.
+ assert.deepEqual(research.correctionEdits(first,undone,first,fields,false,sent).patch,{});
+});

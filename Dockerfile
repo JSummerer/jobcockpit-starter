@@ -9,4 +9,5 @@ COPY static/index.html static/english.js static/language.js static/app.js \
      static/style.css static/dashboard.css static/detail.css static/tools.css \
      static/proposal.example.csv ./static/
 USER 10001:10001
+STOPSIGNAL SIGINT
 ENTRYPOINT ["python", "-B", "/app/cockpit.py"]

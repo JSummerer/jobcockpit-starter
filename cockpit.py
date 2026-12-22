@@ -13,11 +13,13 @@ import math
 import os
 import re
 import secrets
+import selectors
 import shlex
 import sqlite3
 import stat
 import sys
 import tempfile
+import time
 from contextlib import closing
 from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer as BaseHTTPServer
@@ -1730,6 +1732,56 @@ class HTTPServer(BaseHTTPServer):
     # Keep processing serial, including the version checks and writes.
     request_queue_size = max(BaseHTTPServer.request_queue_size, 2 * len(STATIC_FILES))
 
+    def serve_forever(self, poll_interval=None):
+        """Handle one request after another, but never wait for a silent connection.
+
+        Browsers open spare connections and use them later or never. The standard
+        loop reads each one in turn, so a spare one held up every other request.
+        An interrupt ends this loop. The inherited shutdown() does not reach it.
+        """
+        # A connection can be gone again before it is accepted. Do not wait for the next.
+        self.socket.setblocking(False)
+        with selectors.DefaultSelector() as connections:
+            connections.register(self, selectors.EVENT_READ)
+            try:
+                while True:
+                    silent = [key for key in connections.get_map().values() if key.data]
+                    limit = min((key.data[1] for key in silent), default=None)
+                    ready = [key for key, _ in connections.select(
+                        None if limit is None else max(0, limit - time.monotonic()))]
+                    now = time.monotonic()
+                    for key in silent:
+                        if key not in ready and key.data[1] <= now:
+                            connections.unregister(key.fileobj)
+                            self.shutdown_request(key.fileobj)
+                    for key in ready:
+                        if key.fileobj is self:
+                            try:
+                                connection, address = self.get_request()
+                            except OSError:
+                                # Too many open files keep the listener readable. Do not spin.
+                                time.sleep(.05)
+                                continue
+                            until = time.monotonic() + self.RequestHandlerClass.timeout
+                            connections.register(connection, selectors.EVENT_READ, (address, until))
+                        else:
+                            connections.unregister(key.fileobj)
+                            self.answer(key.fileobj, key.data[0])
+            finally:
+                for key in list(connections.get_map().values()):
+                    if key.data:
+                        self.shutdown_request(key.fileobj)
+
+    def answer(self, connection, address):
+        try:
+            self.process_request(connection, address)
+        except Exception:
+            self.handle_error(connection, address)
+            self.shutdown_request(connection)
+        except BaseException:
+            self.shutdown_request(connection)
+            raise
+
 
 class Handler(BaseHTTPRequestHandler):
     # Browser preconnections must not hold this single-writer server indefinitely.
@@ -1905,7 +1957,8 @@ class Handler(BaseHTTPRequestHandler):
                 # Relative actions such as “tomorrow” and a dated completion
                 # note must still mean the day the person saw in the dialog.
                 if 'plan_day' in body and body['plan_day'] != calendar_today().isoformat():
-                    raise ValueError('Der Kalendertag hat gewechselt. Bitte „Heute“ aktualisieren und den Plan erneut prüfen.')
+                    return self.send(400, {'error': 'Der Kalendertag hat gewechselt. Bitte „Heute“ aktualisieren und den Plan erneut prüfen.',
+                                           **calendar_state()})
                 result = save_personal(self.server.db,body['id'],body['personal'],body['version'],body.get('cover_letter_draft'),body.get('favorite'))
             elif route == '/api/selection':
                 result = save_selection(self.server.db, body)

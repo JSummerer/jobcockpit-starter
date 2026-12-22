@@ -26,36 +26,64 @@ function storeDraftLayout(){
  try{localStorage.setItem(draftLayoutKey,JSON.stringify(draftLayout));}catch{/* Keep the session preference. */}
 }
 
-// WebKit can group edits in different fields into one Undo, even across a
-// snippet insertion. Own the two writing histories for this editor's lifetime.
-// Only an actual replacement (e.g. resolving a conflict) starts a new history.
-function editingHistory(field,{el,icon,isBusy}){
- const {input}=field;
- const controls=el('span',undefined,'text-history');
+// A field that grows with its text no longer scrolls by itself. Measure the
+// caret with an invisible copy and bring that line back between the pinned
+// tabs and the save row. Where a field does scroll, the browser follows the
+// caret while typing, but not when the focus returns without scrolling.
+function revealCaret(input,returning=false){
+ if(!input.getClientRects().length||(!returning&&input.scrollHeight>input.clientHeight+2))return;
+ const style=getComputedStyle(input),copy=document.createElement('div'),caret=document.createElement('span');
+ for(const name of ['font','letterSpacing','lineHeight','padding','border','tabSize','textIndent'])copy.style[name]=style[name];
+ Object.assign(copy.style,{position:'absolute',visibility:'hidden',boxSizing:'border-box',width:input.offsetWidth+'px',
+  whiteSpace:'pre-wrap',overflowWrap:'break-word'});
+ caret.textContent='\u200b';
+ // Shift and an arrow key move the start of a backward selection.
+ copy.append(input.value.slice(0,input.selectionDirection==='backward'?input.selectionStart:input.selectionEnd),caret);
+ document.body.append(copy);
+ const line=caret.offsetTop,height=caret.offsetHeight;
+ copy.remove();
+ // Someone may have read on inside the field without moving the caret.
+ if(line<input.scrollTop||line+height>input.scrollTop+input.clientHeight)input.scrollTop=line-(input.clientHeight-height)/2;
+ const top=input.getBoundingClientRect().top+line-input.scrollTop,bottom=top+height;
+ const page=document.scrollingElement,edge=getComputedStyle(page);
+ // A pinch zoom or an on-screen keyboard shows only a part of the window.
+ const view=window.visualViewport,shown=view?.offsetTop??0;
+ const from=Math.max(parseFloat(getComputedStyle(input).scrollMarginBlockStart)||0,shown);
+ const to=Math.min(window.innerHeight-(parseFloat(edge.scrollPaddingBlockEnd)||0),view?shown+view.height:Infinity);
+ if(top<from)page.scrollTop+=top-from;
+ else if(bottom>to)page.scrollTop+=bottom-to;
+}
+
+// The browser's own Undo knows nothing of a text the app has replaced since. It
+// would write old pieces into the new text. WebKit can also group edits in
+// different fields into one step. So each text field keeps its own history.
+// Only an actual replacement (e.g. resolving a conflict) starts a new one.
+const histories=new WeakMap();
+// With a way back, one Undo returns to the text before. Older steps know
+// nothing of the new text and end here.
+function setText(input,value,{wayBack=false}={}){
+ const history=histories.get(input),before=wayBack?history?.snapshot():null;
+ input.value=value;history?.reset(before);
+}
+function ownHistory(input,{isBusy=()=>false,changed=()=>{}}={}){
  const past=[],future=[];
  let current=snapshot(),before=null,group=null,composing=false,inserting=false,replaying=false;
  function snapshot(){
   return {value:input.value,start:input.selectionStart,end:input.selectionEnd,direction:input.selectionDirection,
    top:input.scrollTop,left:input.scrollLeft};
  }
- function action(label,cls,path,redo){
-  const button=el('button',undefined,cls);
-  button.type='button';button.title=label;
-  button.setAttribute('aria-label',field.label.textContent+' · '+label);
-  button.append(icon(path,'detail-line-icon'));
-  button.addEventListener('click',()=>{input.focus({preventScroll:true});move(redo);});
-  controls.append(button);
-  return button;
- }
- const undo=action(t('Rückgängig'),'undo-text','M6 3 2 7l4 4M2 7h8a4 4 0 0 1 4 4v2',false);
- const redo=action(t('Wiederholen'),'redo-text','M10 3l4 4-4 4M14 7H6a4 4 0 0 0-4 4v2',true);
- function sync(){undo.disabled=isBusy()||!past.length;redo.disabled=isBusy()||!future.length;}
+ function sync(){changed(past.length>0,future.length>0);}
  function boundary(){group=null;before=null;}
- field.resetHistory=()=>{
-  past.length=future.length=0;current=snapshot();boundary();sync();
- };
+ function reset(before){
+  past.length=future.length=0;current=snapshot();composing=false;boundary();
+  if(before&&before.value!==current.value)past.push(before);
+  sync();
+ }
+ // An emptied form or a filled-in value does not come with an event.
+ function notice(){if(input.value!==current.value)reset();}
  function move(forward){
   if(input.disabled||input.readOnly||isBusy()||composing)return;
+  notice();
   const from=forward?future:past,to=forward?past:future;
   if(!from.length)return;
   boundary();
@@ -67,6 +95,7 @@ function editingHistory(field,{el,icon,isBusy}){
   replaying=true;
   try{input.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:forward?'historyRedo':'historyUndo'}));}
   finally{replaying=false;}
+  revealCaret(input);
  }
  input.addEventListener('keydown',event=>{
   if(event.defaultPrevented||event.isComposing||composing||event.altKey||!(event.ctrlKey||event.metaKey))return;
@@ -84,9 +113,10 @@ function editingHistory(field,{el,icon,isBusy}){
    if(input!==document.activeElement||handlingMenu)return;
    handlingMenu=true;setTimeout(()=>{handlingMenu=false;},0);
    move(event.inputType==='historyRedo');
-  }else if(!inserting)before=snapshot();
+  }else if(!inserting){if(!composing)notice();before=snapshot();}
  });
- input.addEventListener('blur',boundary);
+ // Not every browser ends a composition when the field is left.
+ input.addEventListener('blur',()=>{composing=false;boundary();});
  input.addEventListener('compositionstart',()=>{boundary();composing=true;});
  input.addEventListener('compositionend',()=>{boundary();composing=false;});
  input.addEventListener('input',event=>{
@@ -109,12 +139,109 @@ function editingHistory(field,{el,icon,isBusy}){
   group=kind?{kind,time:now}:null;
   future.length=0;current=snapshot();sync();
  });
- sync();
- return {controls,sync,transfer(change){
+ const history={sync,move,reset,snapshot,transfer(change){
   boundary();before=snapshot();inserting=true;
   try{return change();}
   finally{inserting=false;boundary();}
  }};
+ histories.set(input,history);sync();
+ return history;
+}
+// The two writing tabs show their history as buttons, too.
+function editingHistory({input,label},{el,icon,isBusy}){
+ const controls=el('span',undefined,'text-history');
+ function action(caption,cls,path,redo){
+  const button=el('button',undefined,cls);
+  button.type='button';button.title=caption;
+  button.setAttribute('aria-label',label.textContent+' · '+caption);
+  button.append(icon(path,'detail-line-icon'));
+  button.addEventListener('click',()=>{input.focus({preventScroll:true});history.move(redo);});
+  controls.append(button);
+  return button;
+ }
+ const undo=action(t('Rückgängig'),'undo-text','M6 3 2 7l4 4M2 7h8a4 4 0 0 1 4 4v2',false);
+ const redo=action(t('Wiederholen'),'redo-text','M10 3l4 4-4 4M14 7H6a4 4 0 0 0-4 4v2',true);
+ const history=ownHistory(input,{isBusy,changed(back,forward){undo.disabled=isBusy()||!back;redo.disabled=isBusy()||!forward;}});
+ return {...history,controls};
+}
+
+// Enter on a list line starts the next item. On an empty item it ends the list.
+// A lone number is more often a date (“22. Dezember”) than a list, so counting
+// continues only below the preceding number.
+function listBreak(value,caret){
+ const start=value.lastIndexOf('\n',caret-1)+1,line=value.slice(start,caret);
+ const item=line.match(/^([ \t]*)(?:([-*•–])|(\d{1,3})([.)]))[ \t]+(.*)$/);
+ if(!item)return null;
+ const [,indent,bullet,number,mark,content]=item;
+ if(number){
+  const previous=value.slice(value.lastIndexOf('\n',start-2)+1,Math.max(0,start-1));
+  if(!previous.startsWith(indent+(number-1)+mark+' '))return null;
+ }
+ if(content.trim())return {start:caret,end:caret,text:'\n'+indent+(bullet??Number(number)+1+mark)+' '};
+ const rest=value.slice(caret).split('\n',1)[0];
+ return rest.trim()?null:{start,end:caret+rest.length,text:''};
+}
+// Notes often hold a meeting link or a contact. Only complete http(s) and mail
+// addresses qualify, never other schemes or links with credentials.
+function textLinks(text){
+ const links=new Map(),short=label=>Array.from(label).length>48?Array.from(label).slice(0,47).join('')+'…':label;
+ // Runs on every keystroke. The bounds keep a pasted blob from stalling it.
+ const rest=text.replace(/\bhttps?:\/\/[^\s<>"„“”«»]+/giu,found=>{
+  if(found.length>2000)return ' ';
+  // The sentence may close a bracket that the address did not open.
+  let end=found.length,extra=found.split(')').length-found.split('(').length;
+  while(end&&(/[.,;:!?'’]/u.test(found[end-1])||found[end-1]===')'&&extra-->0))end--;
+  const address=found.slice(0,end);
+  try{
+   const url=new URL(address);
+   if(url.hostname.includes('.')&&!url.username&&!url.password)
+    links.set(url.href,{href:url.href,label:short((url.host+url.pathname+url.search).replace(/\/$/,'')),title:url.href});
+  }catch{/* An unfinished address stays plain text. */}
+  return ' ';
+ });
+ // Part of a longer address would reach someone else. Copied text can hold
+ // special dashes and invisible characters, so next to those nothing is linked.
+ const mail=/(?<![\p{L}\p{M}\p{N}\p{Dash}\p{Cf}.!#$%&*+/=?^_`{|}~]|[\p{L}\p{M}\p{N}]['’])[\p{L}\p{N}][\p{L}\p{M}\p{N}.!#$%&'*+/=?^_`{|}~-]{0,63}@(?:[\p{L}\p{M}\p{N}-]{1,63}\.){1,8}\p{L}[\p{L}\p{M}]{1,62}(?![\p{L}\p{M}\p{N}\p{Dash}\p{Cf}]|\.[\p{L}\p{N}])/gu;
+ for(const {0:found,index} of rest.matchAll(mail)){
+  // Nor does an address start behind a word broken at the end of the last line.
+  // A full stop there is far more often the end of a sentence.
+  if(/[\p{L}\p{M}\p{N}][\p{Dash}\p{Cf}][^\S\n]*\n[^\S\n]*$/u.test(rest.slice(Math.max(0,index-200),index)))continue;
+  const address=found.normalize('NFC');
+  const href='mailto:'+encodeURIComponent(address).replace('%40','@');
+  links.set(href,{href,label:short(address),title:address});
+ }
+ return [...links.values()].slice(0,8);
+}
+function textSize(text){
+ return {words:text.match(/[\p{L}\p{M}\p{N}]+(?:[-’'.][\p{L}\p{M}\p{N}]+)*/gu)?.length??0,characters:Array.from(text).length};
+}
+
+// A reused letter must not keep the previous employer's name. Names are plain
+// text here and count only as whole words, in the spelling of that job. A name
+// inside the current employer's own name belongs to that one.
+function wholeWords(text,name){
+ const found=[],letter=/[\p{L}\p{M}\p{N}]/u;
+ for(let at=text.indexOf(name);at>=0;){
+  const before=Array.from(text.slice(Math.max(0,at-2),at)).at(-1)??'';
+  const after=String.fromCodePoint(text.codePointAt(at+name.length)??32);
+  const whole=!letter.test(before)&&!letter.test(after);
+  if(whole)found.push(at);
+  at=text.indexOf(name,at+(whole?name.length:1));
+ }
+ return found;
+}
+function nameMatches(text,name,own){
+ if(name.length<2||name===own||!text.includes(name))return [];
+ const current=own.includes(name)?wholeWords(text,own):[];
+ let next=0;
+ return wholeWords(text,name).filter(at=>{
+  while(next<current.length&&current[next]+own.length<at+name.length)next++;
+  return !(next<current.length&&current[next]<=at);
+ });
+}
+// The longest name first, so that replacing it leaves no part of it behind.
+function foreignEmployer(text,own,others){
+ return others.filter(name=>nameMatches(text,name,own).length).sort((a,b)=>b.length-a.length)[0]??null;
 }
 
 // Only add separators at word boundaries. Leave the letter, punctuation and
@@ -129,6 +256,17 @@ function insertion(before,after,source){
  }
  return {left:separator(before,body),body,right:separator(body,after)};
 }
+// Replace a range as one deliberate edit. The native command also scrolls the
+// caret into view in a long text.
+function replaceRange(input,text,start,end){
+ const before=input.value;
+ input.focus({preventScroll:true});
+ input.setSelectionRange(start,end);
+ if(!document.execCommand?.(text?'insertText':'delete',false,text)&&input.value===before){
+  input.setRangeText(text,start,end,'end');
+  input.dispatchEvent(new Event('input',{bubbles:true}));
+ }
+}
 // A selected passage and a saved snippet go through the same length, spacing
 // and undo path. The normal input event updates the personal editor.
 function insertPassage(draft,source,error,atEnd=false){
@@ -141,25 +279,25 @@ function insertPassage(draft,source,error,atEnd=false){
   error.textContent=t('Der Entwurf wäre länger als 50.000 Zeichen. Nichts eingefügt.');
   return false;
  }
- draft.focus({preventScroll:true});
- draft.setSelectionRange(start,end);
- // Native insertion also scrolls the caret into view in long letters.
- if(!document.execCommand?.('insertText',false,text)&&draft.value===before){
-  draft.setRangeText(text,start,end,'end');
-  draft.dispatchEvent(new Event('input',{bubbles:true}));
- }
+ replaceRange(draft,text,start,end);
  return true;
 }
 
-function snippetPicker(draft,library,close,node,placeText){
+// The first words name a passage well enough to find it again.
+function passageTitle(text){
+ const line=text.trim().split('\n',1)[0].trim(),letters=Array.from(line);
+ return letters.length<=60?line.replace(/[\s.,;:]+$/,'')||line:letters.slice(0,60).join('').replace(/\s+\S*$/u,'')+' …';
+}
+function snippetPicker(draft,library,letters,close,node,placeText,saveSnippet){
  function action(label,cls){
   const button=node('button',label,cls);
   button.type='button';
   return button;
  }
- const snippets=library.map(({id,title,body})=>({id,title,body}));
+ const snippets=[...library.map(({id,title,body})=>({id,title,body})),
+  ...letters.map(({id,employer,title,body})=>({id:'letter/'+id,title:employer+' · '+title,body,letter:true}))];
  const box=node('div',undefined,'full snippet-picker');
- const search=node('input'),label=node('label',t('Gespeicherten Textbaustein wählen')),select=node('select');
+ const search=node('input'),label=node('label',letters.length?t('Textbaustein oder früheres Anschreiben wählen'):t('Gespeicherten Textbaustein wählen')),select=node('select');
  const context=node('p',undefined,'snippet-context'),preview=node('mark','','snippet-preview'),error=node('p','','snippet-error');
  error.setAttribute('role','alert');
  search.type='search';search.placeholder=t('Titel oder Text suchen');search.setAttribute('aria-label',t('Textbausteine durchsuchen'));
@@ -167,12 +305,38 @@ function snippetPicker(draft,library,close,node,placeText){
  const insert=action(t('An Schreibmarke einfügen'),'primary'),append=action(t('Am Ende anhängen'));
  const controls=node('div',undefined,'snippet-insert-actions');
  controls.append(insert,append);
+ // The other direction. It lives in this panel, so selecting text moves nothing.
+ const keep=action(t('Auswahl als neuen Baustein speichern'),'keep-passage'),kept=node('p','','keep-feedback');
+ kept.setAttribute('role','status');
+ let keptText=null;
+ // A selection often takes the line break behind the paragraph with it.
+ const passage=()=>draft.value.slice(draft.selectionStart,draft.selectionEnd).replace(/^(?:[^\S\n]*\n)+/,'').trimEnd();
+ function syncKeep(){
+  const body=passage();
+  keep.hidden=!body;keep.disabled=body===keptText;
+ }
+ keep.addEventListener('click',async()=>{
+  const body=passage();
+  if(!body||body===keptText)return;
+  const {snippet,problem}=await saveSnippet({title:passageTitle(body),body});
+  if(snippet){
+   keptText=body;
+   snippets.push({id:snippet.id,title:snippet.title,body:snippet.body});
+   const chosen=selected?.id;
+   filter();
+   if(chosen){select.value=chosen;selected=snippets.find(item=>item.id===chosen)??null;sync();}
+  }
+  kept.textContent=snippet?t`Gespeichert als „${snippet.title}“.`:problem;
+  syncKeep();
+  draft.focus({preventScroll:true});
+ });
  // Keep the entire picker bound to the displayed library snapshot across a personal save.
  let selected=null,previewed=null;
  function sync(){
   const {value,selectionStart:start,selectionEnd:end}=draft;
   if(previewed&&previewed.selected===selected&&previewed.value===value&&previewed.start===start&&previewed.end===end)return;
   previewed={value,start,end,selected};
+  syncKeep();
   const range=draft.selectionEnd>draft.selectionStart;
   insert.textContent=range?t('Auswahl ersetzen'):t('An Schreibmarke einfügen');
   insert.disabled=append.disabled=!selected;
@@ -188,19 +352,27 @@ function snippetPicker(draft,library,close,node,placeText){
   }
   error.textContent='';
  }
+ const empty=node('p',t('Noch keine Bausteine. Markiere eine Passage im Brief, um sie hier zu speichern.'),'snippet-empty');
  function filter(){
+  empty.hidden=snippets.length>0;
+  for(const part of [search,label,context,controls])part.hidden=!snippets.length;
   const q=search.value.trim().toLocaleLowerCase('de');
   const matches=snippets.filter(item=>[item.title,item.body].some(value=>value.toLocaleLowerCase('de').includes(q)));
   select.replaceChildren(new Option(matches.length?t('Baustein auswählen'):t('Keine Treffer'),''));
-  for(const item of matches)select.append(new Option(item.title,item.id));
+  const earlier=node('optgroup');earlier.label=t('Frühere Anschreiben');
+  for(const item of matches)(item.letter?earlier:select).append(new Option(item.title,item.id));
+  if(earlier.children.length)select.append(earlier);
   selected=q&&matches.length===1?matches[0]:null;
   select.value=selected?.id||'';
   sync();
  }
  function add(atEnd){
+  const starting=selected?.letter&&!draft.value;
   if(!selected||!placeText(selected.body,error,atEnd))return;
   close();
   draft.focus({preventScroll:true});
+  // Revising an earlier letter starts with its first line.
+  if(starting){draft.setSelectionRange(0,0);draft.scrollTop=0;}
   draft.scrollIntoView?.({block:'nearest'});
  }
  search.addEventListener('input',filter);
@@ -216,9 +388,9 @@ function snippetPicker(draft,library,close,node,placeText){
  for(const event of ['input','select','selectionchange','blur'])draft.addEventListener(event,refresh);
  insert.addEventListener('click',()=>add(false));
  append.addEventListener('click',()=>add(true));
- box.append(search,label,context,controls,error);
+ box.append(empty,search,label,context,controls,error,keep,kept);
  filter();
- return {box,refresh,open(){
+ return {box,refresh,isEmpty:()=>!snippets.length,open(){
   sync();search.focus({preventScroll:true});box.scrollIntoView?.({block:'nearest'});
  }};
 }
@@ -266,36 +438,123 @@ function noteTransfer(tools,notes,draft,{el,revealInView},placeText){
  return sync;
 }
 
-function letterTools(draft,notes,snippets,ui,history){
+// Small aids for a running log of calls, questions and links. Each one is an
+// ordinary edit with its own undo step.
+function noteTools(notes,history,ui){
+ const {el,icon,isBusy,today,safeLink}=ui,{input}=notes;
+ function edit(text,start,end){
+  if(!language.withinTextLimit(input.value.slice(0,start)+text+input.value.slice(end)))return false;
+  history.transfer(()=>replaceRange(input,text,start,end));
+  return true;
+ }
+ input.addEventListener('keydown',event=>{
+  // Safari reports the Enter that confirms an input method as key code 229.
+  if(event.key!=='Enter'||event.defaultPrevented||event.isComposing||event.keyCode===229||
+     event.shiftKey||event.altKey||event.ctrlKey||event.metaKey||input.selectionStart!==input.selectionEnd)return;
+  const change=listBreak(input.value,input.selectionStart);
+  if(change&&edit(change.text,change.start,change.end))event.preventDefault();
+ });
+ const date=el('button',undefined,'insert-date');
+ date.type='button';date.title=t('Heutiges Datum in neuer Zeile einfügen');date.setAttribute('aria-label',date.title);
+ date.append(icon('M3 4h10v10H3zM3 7h10M6 2v3m4-3v3','detail-line-icon'));
+ const error=el('p','','insert-note-error');
+ error.setAttribute('role','alert');error.dataset.for='notes';
+ input.addEventListener('input',()=>{error.textContent='';});
+ date.addEventListener('click',()=>{
+  const day=today();
+  if(isBusy()||!day)return;
+  // Finish the current line first. An empty line takes the entry itself.
+  const {value,selectionEnd}=input,next=value.indexOf('\n',selectionEnd),end=next<0?value.length:next;
+  if(!edit((end&&value[end-1]!=='\n'?'\n':'')+language.day(day)+' · ',end,end))
+   error.textContent=t('Die Notizen wären länger als 50.000 Zeichen.');
+ });
+ history.controls.append(date);
+ const row=el('p',undefined,'note-links');
+ let shown='';
+ input.after(row,error);
+ return ()=>{
+  const links=textLinks(input.value),next=links.map(link=>link.href).join('\n');
+  row.hidden=!links.length;
+  if(next===shown)return;
+  shown=next;
+  row.replaceChildren(el('span',t('In der Notiz')),...links.map(({href,label,title})=>{
+   const web=!href.startsWith('mailto:'),link=web?safeLink(href,label+' ↗'):el('a',label);
+   if(!web)link.href=href;
+   link.title=title;
+   return link;
+  }));
+ };
+}
+
+function letterTools(draft,notes,snippets,letters,employer,ui,history){
  const {el,copyFieldText}=ui;
  const placeText=(...args)=>history.transfer(()=>insertPassage(draft.input,...args));
  const tools=el('div',undefined,'letter-tools');
- let picker;
- if(snippets?.length){
-  tools.classList.add('writing-snippets');
-  const toggle=el('button',t('Textbaustein einfügen'));
-  toggle.type='button';toggle.setAttribute('aria-expanded','false');toggle.setAttribute('aria-controls','draft-snippet-picker');
-  picker=snippetPicker(draft.input,snippets,()=>{
-   picker.box.hidden=true;toggle.setAttribute('aria-expanded','false');
-  },el,placeText);
-  picker.box.id='draft-snippet-picker';picker.box.hidden=true;
-  toggle.addEventListener('click',()=>{
-   picker.box.hidden=!picker.box.hidden;toggle.setAttribute('aria-expanded',String(!picker.box.hidden));
-   if(!picker.box.hidden)picker.open();
-  });
-  tools.append(toggle,picker.box);
- }
+ tools.classList.add('writing-snippets');
+ const source=snippets?.length?t('Textbaustein einfügen'):letters.length?t('Früheres Anschreiben einfügen'):null;
+ const toggle=el('button',source??t('Textbausteine'));
+ toggle.type='button';toggle.setAttribute('aria-expanded','false');toggle.setAttribute('aria-controls','draft-snippet-picker');
+ const picker=snippetPicker(draft.input,snippets??[],letters,()=>{
+  picker.box.hidden=true;toggle.setAttribute('aria-expanded','false');
+ },el,placeText,ui.saveSnippet);
+ picker.box.id='draft-snippet-picker';picker.box.hidden=true;
+ toggle.addEventListener('click',()=>{
+  picker.box.hidden=!picker.box.hidden;toggle.setAttribute('aria-expanded',String(!picker.box.hidden));
+  if(!picker.box.hidden)picker.open();
+ });
+ // Without anything to insert, the first letter can still supply a snippet.
+ function syncToggle(){toggle.hidden=picker.isEmpty()&&!draft.input.value&&picker.box.hidden;}
+ draft.input.addEventListener('input',syncToggle);
+ tools.append(toggle,picker.box);
  const syncNote=noteTransfer(tools,notes.input,draft.input,ui,placeText);
  const copyLetter=el('button',t('Text kopieren'),'copy-letter'),copyFeedback=el('span','','letter-copy-feedback');
  copyLetter.type='button';copyLetter.setAttribute('aria-label',t('Anschreiben als Text kopieren'));
  copyFeedback.setAttribute('role','status');
  copyLetter.addEventListener('click',()=>copyFieldText(draft.input,copyFeedback));
  draft.input.addEventListener('input',()=>{copyFeedback.textContent='';});
- const box=tools.querySelector('.snippet-picker');
- tools.append(copyLetter,copyFeedback);
- if(box)tools.append(box);
- draft.input.before(tools);
- return ()=>{copyLetter.hidden=!draft.input.value;syncNote();picker?.refresh();};
+ // Application portals often limit the length of a letter or of one answer.
+ const size=el('span',undefined,'letter-size');
+ function showSize(){
+  const {value,selectionStart,selectionEnd}=draft.input,part=value.slice(selectionStart,selectionEnd);
+  const {words,characters}=textSize(part||value),count=number=>number.toLocaleString(language.locale);
+  const text=!value?'':(part?t('Auswahl · '):'')+(words===1?t('1 Wort'):t`${count(words)} Wörter`)+' · '+t`${count(characters)} Zeichen`;
+  if(size.textContent!==text)size.textContent=text;
+ }
+ for(const event of ['input','select','selectionchange','blur'])draft.input.addEventListener(event,showSize);
+ const check=el('p',undefined,'letter-check'),checkText=el('span'),replace=el('button');
+ const others=[...new Set(letters.map(letter=>letter.employer.trim()))];
+ let foreign=null;
+ check.setAttribute('role','status');check.hidden=true;replace.type='button';check.append(checkText,replace);
+ function showCheck(){
+  // The employer can be corrected while this editor stays open.
+  const own=employer().trim();
+  foreign=foreignEmployer(draft.input.value,own,others);
+  check.hidden=!foreign;replace.hidden=!own;
+  const say=(node,text)=>{if(node.textContent!==text)node.textContent=text;};
+  say(checkText,foreign?t`Im Text steht „${foreign}“, der Arbeitgeber eines anderen Anschreibens.`:'');
+  say(replace,foreign?t`Durch „${own}“ ersetzen`:'');
+ }
+ replace.addEventListener('click',()=>{
+  if(ui.isBusy()||!foreign)return;
+  const {input}=draft,name=foreign,own=employer().trim(),found=nameMatches(input.value,name,own);
+  let text='',from=0;
+  // A letter holds at most 50,000 characters, each one or two units long.
+  const fits=input.value.length+found.length*(own.length-name.length)<=100000;
+  if(fits)for(const at of found){text+=input.value.slice(from,at)+own;from=at+name.length;}
+  text+=input.value.slice(from);
+  if(!fits||!language.withinTextLimit(text)){checkText.textContent=t('Der Entwurf wäre länger als 50.000 Zeichen. Nichts eingefügt.');return;}
+  history.transfer(()=>{
+   input.value=text;
+   input.dispatchEvent(new Event('input',{bubbles:true}));
+  });
+  input.focus({preventScroll:true});
+  input.setSelectionRange(found[0],found[0]+own.length);
+  revealCaret(input);
+ });
+ draft.input.addEventListener('input',showCheck);
+ tools.append(copyLetter,copyFeedback,size,picker.box);
+ draft.input.before(tools,check);
+ return ()=>{copyLetter.hidden=!draft.input.value;syncToggle();showSize();showCheck();syncNote();picker.refresh();};
 }
 
 function writingPanel(field,el){
@@ -362,6 +621,7 @@ function writingReference(profile,notesInput,draftInput,updateTools,ui,notesHist
   }else if(bounds.top>=viewportBottom()||bounds.bottom<=tabsBottom()){
    revealInView(draftInput);
   }
+  revealCaret(draftInput,true);
  }
  resume.addEventListener('click',resumeLetter);
  notesInput.addEventListener('keydown',event=>{
@@ -392,9 +652,10 @@ function writingReference(profile,notesInput,draftInput,updateTools,ui,notesHist
    button.setAttribute('aria-pressed',String(selected));readers[button.dataset.source].hidden=!selected;
   }
   // The same textarea owns undo, the selection, and the versioned value in both places.
+  const problem=notesInput.parentElement.querySelector('[data-for=notes]');
   if(sideNotes&&!wasInSide){
    header.append(notesHistory);
-   readers.notes.append(notesInput);
+   readers.notes.append(notesInput,problem);
    notesInput.setAttribute('aria-label',t('Meine Notizen'));
    notesInput.placeholder=t('Notiz schreiben …');
    notesInput.title=t('Text markieren, um ihn ins Anschreiben einzufügen');
@@ -402,6 +663,7 @@ function writingReference(profile,notesInput,draftInput,updateTools,ui,notesHist
    const heading=notesHome.querySelector('.draft-editor-heading');
    heading.querySelector('label').after(notesHistory);
    heading.after(notesInput);
+   notesHome.querySelector('.note-links').after(problem);
    notesInput.removeAttribute('aria-label');notesInput.removeAttribute('placeholder');
    notesInput.removeAttribute('title');
   }
@@ -414,12 +676,14 @@ function writingReference(profile,notesInput,draftInput,updateTools,ui,notesHist
  return {reference,sync,focusReader};
 }
 
-function create({notes,draft,profile,snippets},ui){
+function create({notes,draft,profile,snippets,letters=[],employer=()=>''},ui){
  const {el,icon,isBusy,revealInView}=ui;
  const notesBody=writingPanel(notes,el),draftBody=writingPanel(draft,el);
  const editors={notes:{field:notes,body:notesBody,history:editingHistory(notes,ui)},
   draft:{field:draft,body:draftBody,history:editingHistory(draft,ui)}};
- const updateTools=letterTools(draft,notes,snippets,ui,editors.draft.history);
+ const updateLetter=letterTools(draft,notes,snippets,letters,employer,ui,editors.draft.history);
+ const updateNotes=noteTools(notes,editors.notes.history,ui);
+ const updateTools=()=>{updateLetter();updateNotes();};
  let activeTask,profileHome;
  const surface=el('div',undefined,'detail-panel writing-surface'),workspace=el('div',undefined,'draft-workspace');
  const {reference,sync:syncReference,focusReader}=writingReference(profile,notes.input,draft.input,updateTools,ui,editors.notes.history.controls);
@@ -513,10 +777,18 @@ function create({notes,draft,profile,snippets},ui){
   workspace.append(divider);
  }
  function syncHistory(){for(const editor of Object.values(editors))editor.history.sync();}
- return {surface,workspace,notesBody,draftBody,sync,updateTools,syncHistory,referenceOpen:()=>draftLayout.open};
+ // Unlike a reload this stays an edit, so undo can bring the text back.
+ function returnTo(task,text){
+  const {field:{input},history}=editors[task];
+  history.transfer(()=>{
+   input.value=text;
+   input.dispatchEvent(new Event('input',{bubbles:true}));
+  });
+ }
+ return {returnTo,surface,workspace,notesBody,draftBody,sync,updateTools,syncHistory,referenceOpen:()=>draftLayout.open};
 }
 
-const api={create,insertion};
+const api={create,ownHistory,setText,insertion,listBreak,textLinks,textSize,nameMatches,foreignEmployer};
 if(typeof module!=='undefined'&&module.exports)module.exports=api;
 else root.CockpitWriting=api;
 })(typeof globalThis!=='undefined'?globalThis:this);

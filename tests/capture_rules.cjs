@@ -74,3 +74,9 @@ test('Empty rows retain the source numbering and a headerless first row stays a 
   ]);
   assert.throws(()=>parseTable('A\tB\n\nX\tY\nbad'),/Zeile 4/);
 });
+
+test('The size of a pasted table counts characters like every field does',()=>{
+  const row='A\tB\t'+'🌍'.repeat(50000)+'\n';
+  assert.equal(parseTable(row.repeat(21),false).rows.length,21);
+  assert.throws(()=>parseTable('x'.repeat(2000001),false),/2 Millionen/);
+});

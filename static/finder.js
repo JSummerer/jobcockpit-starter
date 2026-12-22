@@ -27,7 +27,7 @@ function makeFinderActionIcon(name) {
 // This dialog reads the current workspace, including when another view refreshed it.
 // Its callbacks use the same navigation and unsaved-edit checks as ordinary links.
 window.CockpitFinder = {
-  install({ canOpen, getJobs, getActions, openView, openJob }) {
+  install({ canOpen, getJobs, getActions, openView, openJob, searchTexts, openTexts }) {
     const t = window.CockpitLanguage?.t ?? (text => text);
     const byId = id => document.getElementById(id);
     const dialog = byId('finder-dialog');
@@ -149,13 +149,21 @@ window.CockpitFinder = {
         renderActions(t('Erfassen'), globalActions.filter(action => action.group === 'intake'));
       }
       if (!namedArea) renderAreas();
+      // The list also searches the wording of listings and notes. Offer it
+      // last, and only if it finds a job that the names above do not.
+      const text = input.value.trim(), inTexts = text ? searchTexts(text) : [], named = new Set(jobs);
+      const more = inTexts.some(job => !named.has(job));
+      if (more) {
+        option(group(t('Weitere Treffer')), t('In Stellentexten und Notizen suchen'),
+          inTexts.length + (inTexts.length === 1 ? t(' Stelle') : t(' Stellen')), () => openTexts(text), makeFinderActionIcon('search'));
+      }
       const counts = [
         jobs.length > 8 ? t('8 von ') + jobs.length + t(' Stellen') : jobs.length ? jobs.length + (jobs.length === 1 ? t(' Stelle') : t(' Stellen')) : '',
         actions.length ? actions.length + (actions.length === 1 ? t(' Aktion') : t(' Aktionen')) : '',
         destinations.length ? destinations.length + (destinations.length === 1 ? t(' Bereich') : t(' Bereiche')) : '',
       ].filter(Boolean);
       byId('finder-count').textContent = !query ? '' :
-        counts.join(' · ') || t('Keine Treffer. Versuche einen anderen Suchbegriff.');
+        counts.join(' · ') || (more ? t('Nicht in Titel, Unternehmen oder Ort gefunden.') : t('Keine Treffer. Versuche einen anderen Suchbegriff.'));
       results.scrollTop = 0;
     }
 

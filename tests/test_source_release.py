@@ -24,6 +24,9 @@ class DistributionTests(unittest.TestCase):
         recipe = (cockpit.ROOT / 'Dockerfile').read_text(encoding='utf-8').replace('\\\n', ' ')
         copied = [name for line in recipe.splitlines() if line.startswith('COPY ') for name in line.split()[1:-1]]
         self.assertCountEqual(expected, copied)
+        # As process 1 the server ignores SIGTERM, so Docker would kill it.
+        # test_deployment checks that it ends cleanly on SIGINT.
+        self.assertIn('STOPSIGNAL SIGINT', recipe.splitlines())
         rules = (cockpit.ROOT / '.dockerignore').read_text(encoding='utf-8').splitlines()
         self.assertEqual({line for line in rules if line and not line.startswith('#')},
                          {'**', '!Dockerfile', '!.dockerignore', '!static/', 'static/**',

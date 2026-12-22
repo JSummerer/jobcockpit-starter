@@ -134,7 +134,7 @@ test('Start from a compact summary, save a plan explicitly, and reuse the new ve
     assert.equal(state().textContent, 'Sichtung Zu sichten');
     assert.equal(summary('next_step'), null);
     assert.equal(panel().dataset.detailTask, 'profile');
-    assert.equal(q('.writing-snippets'), null, 'There is no snippet picker for an empty library');
+    assert.equal(q('.writing-snippets > button').hidden, true, 'An empty library and an empty letter need no snippet picker');
     assert.equal(q('.favorite-toggle'), null, 'One visible action for the saved selection');
     tab('application').click();
     assert.equal(panel().dataset.detailTask, 'application');

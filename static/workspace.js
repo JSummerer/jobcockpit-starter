@@ -1,5 +1,6 @@
-/* The browser's shared read and write contract. No rendering, navigation or
-   retries here. A rejected snapshot must never replace a good session token. */
+/* The browser's shared read and write contract. No rendering or navigation here.
+   The only retry follows a refused session token, which the server checks before
+   it reads the request. A rejected snapshot must never replace a good token. */
 (function(root){
 'use strict';
 const language=root.CockpitLanguage;
@@ -51,15 +52,54 @@ function create({current,personalFields,selectionLabels}){
   unconfirmedPersonal.clear();
  }
 
+ // Every server start creates a new token, so an open page would never save
+ // again. Adopt the new token only when file, path and program version are
+ // known, unchanged and the records do not contradict the loaded ones. Leave
+ // those records alone. The request still checks its own version.
+ async function renewSession(token){
+  const known=current(),active=known.active_database;
+  if(workingFileChanged)block(warning);
+  if(known.csrf!==token)return true;
+  if(!active?.file_key||!active.path||!known.application_build)return false;
+  try{
+   const response=await fetch('/api/state'),next=await response.json();
+   // Another request may have finished first, with a newer token or a warning.
+   if(workingFileChanged)block(warning);
+   if(current().csrf!==token)return true;
+   if(next?.file_changed)block();
+   if(!response.ok)throw Error(language.diagnostic(next?.error));
+   validateWorkspace(next);
+   if(next.csrf===token)return false;
+   current().csrf=next.csrf;
+   return true;
+  }catch(error){
+   if(error.beforeWrite)throw error;
+   // The request was refused unread, so this is a definite failure.
+   const failure=Error(t('Der lokale Server hat die Sitzung gewechselt, sein Stand ist gerade nicht lesbar. Versuche es erneut. ')+
+    (error instanceof TypeError||error instanceof SyntaxError?'':error.message));
+   failure.status=403;failure.details={error:failure.message};
+   throw failure;
+  }
+ }
+
  async function api(path,body){
   if(body!==undefined&&workingFileChanged)block(warning);
-  const state=current();
-  const options=body===undefined?{}:{
+  const send=()=>fetch(path,body===undefined?{}:{
    method:'POST',
-   headers:{'Content-Type':'application/json','X-Cockpit-Token':state.csrf},
+   headers:{'Content-Type':'application/json','X-Cockpit-Token':current().csrf},
    body:JSON.stringify(body)
-  };
-  const response=await fetch(path,options),result=await response.json();
+  });
+  const token=current().csrf;
+  let response,result;
+  try{
+   response=await send();
+   if(response.status===403&&body!==undefined&&token&&await renewSession(token))response=await send();
+   result=await response.json();
+  }catch(error){
+   // Without a complete reply a browser only says "Failed to fetch" or "Load failed".
+   if(!(error instanceof TypeError||error instanceof SyntaxError))throw error;
+   throw Error(t('Keine gültige Antwort vom lokalen Server. Prüfe, ob er noch läuft.'),{cause:error});
+  }
   if(result?.file_changed)block();
   if(response.ok&&path==='/api/state')checkIdentity(result);
   if(!response.ok){
@@ -76,11 +116,15 @@ function create({current,personalFields,selectionLabels}){
  }
 
  async function download(path,mime){
-  const token=current().csrf;
+  let token=current().csrf;
   if(workingFileChanged||!token)throw Error(warning);
-  const response=await fetch(path,{headers:{'X-Cockpit-Token':token},cache:'no-store',redirect:'error'});
+  const request=()=>fetch(path,{headers:{'X-Cockpit-Token':token},cache:'no-store',redirect:'error'});
+  let response=await request();
+  if(response.status===403&&await renewSession(token)){token=current().csrf;response=await request();}
+  // A refused session says nothing about the file. The next save checks both.
+  if(response.status===403)throw Error(t('Nicht heruntergeladen, weil der lokale Server neu gestartet wurde. Versuche es erneut oder lade die Seite neu.'));
   // An older server may ignore the header. Require positive confirmation.
-  if([403,409].includes(response.status)||response.ok&&response.headers.get('X-Cockpit-Download')!=='session-checked'){
+  if(response.status===409||response.ok&&response.headers.get('X-Cockpit-Download')!=='session-checked'){
    if(token===current().csrf)block();
    throw Error(workingFileWarning);
   }

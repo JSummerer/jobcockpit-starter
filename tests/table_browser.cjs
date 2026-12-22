@@ -278,3 +278,51 @@ module.exports.correctionRead=async({page,read,snap,report,nav})=>{
   assert.equal(await field('notes').inputValue(),'Nur hier im Formular');
   report.confirmed={writes,retained:true};
 };
+
+// Someone completed the first pasted job in another tab while its reply was
+// lost. A form cannot always show those values. The second row must stay reachable.
+module.exports.changedRow=async({page,read,snap,report,base})=>{
+  const click=selector=>page.locator(selector).click();
+  await enterRows(page);
+  await page.route('**/api/manual',async route=>{
+    assert.equal((await route.fetch()).status(),200);
+    await route.abort();
+  },{times:1});
+  await click('#create-manual');
+  await page.locator('#manual-check').waitFor();
+  const {jobs:[job],csrf}=await read();
+  const saved=await page.request.post(base+'/api/personal',{headers:{Origin:base,'X-Cockpit-Token':csrf},
+    data:{id:job.id,version:job.personal_version,personal:{...job.personal,followup_on:'nach Weihnachten'}}});
+  assert.equal(saved.status(),200);
+  await click('#manual-check');
+  await page.locator('#manual-differences').filter({hasText:'nach Weihnachten'}).waitFor();
+  await snap('changed-row');
+  page.once('dialog',dialog=>dialog.accept());
+  await page.locator('#manual-differences button').filter({hasText:'behalten und weiter'}).click();
+  assert.match(await page.locator('#table-row').innerText(),/Stelle 2 von 3/);
+  assert.equal(await page.locator('#new-form [name=employer]').inputValue(),'River');
+  // Only a note was added after the lost reply. Staying in the table is a choice, too.
+  await page.route('**/api/manual',async route=>{
+    assert.equal((await route.fetch()).status(),200);
+    await route.abort();
+  },{times:1});
+  await click('#create-manual');
+  await page.locator('#manual-check').waitFor();
+  await page.locator('#new-form [name=notes]').evaluate(node=>{node.closest('details')?.setAttribute('open','');});
+  await page.locator('#new-form [name=notes]').fill('Erst nach dem Absenden ergänzt');
+  page.once('dialog',dialog=>dialog.dismiss());
+  await click('#manual-check');
+  const stay=page.locator('#manual-differences button').filter({hasText:'behalten und weiter'});
+  await stay.waitFor();
+  assert.equal(await page.locator('#new-form [name=notes]').inputValue(),'Erst nach dem Absenden ergänzt');
+  await snap('added-note');
+  page.once('dialog',dialog=>dialog.accept());
+  await stay.click();
+  await page.locator('#table-row').filter({hasText:'Stelle 3 von 3'}).waitFor();
+  await click('#create-manual');
+  await page.locator('#message').filter({hasText:'Tabelle abgeschlossen'}).waitFor();
+  const {jobs}=await read();
+  assert.deepEqual(jobs.map(item=>item.research.employer).sort(),['Lake','Orchard','River']);
+  assert.equal(jobs.find(item=>item.id===job.id).personal.followup_on,'nach Weihnachten');
+  report.changedRow={jobs:jobs.length};
+};

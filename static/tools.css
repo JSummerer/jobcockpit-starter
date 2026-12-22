@@ -498,6 +498,7 @@ body:has(#proposal-review-dialog[open]) { overflow: hidden; }
 #snippets-view .snippet-item + .snippet-item { border-top: 1px solid var(--line); }
 .snippet-description { min-width: 0; }
 .snippet-item-action {
+  flex: none;
   color: var(--accent-dark);
   font-size: 12px;
   font-weight: 500;

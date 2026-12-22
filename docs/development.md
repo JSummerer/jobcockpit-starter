@@ -25,6 +25,8 @@ Beim Klick auf **Merken** ruft [app.js](../static/app.js) die Funktion `requestS
 
 Die Oberfläche prüft ID, Entscheidung und neue Version. Beim erneuten Laden leitet `personal_selection` die Anzeige aus dem gespeicherten Stand ab. Ein Versionskonflikt führt zu HTTP 409. Bei unklarer Antwort Eingaben behalten und zuerst den gespeicherten Stand prüfen. Die Rechercheversion bleibt unabhängig.
 
+Änderungen an der Texteingabe betreffen auch die Wiederherstellung. [app.js](../static/app.js) verwaltet die offenen Eingaben im Tab, [personal.js](../static/personal.js) den Vergleich der Fassungen und [writing.js](../static/writing.js) den Schreibverlauf. Prüfe die betroffenen Fälle mit [editing_dom.cjs](../tests/editing_dom.cjs) und im Browser mit `--editing`. Für den Wechsel zwischen Tabellenzeilen gibt es `--leftover`.
+
 ## Tests ausführen
 
 Python ab 3.11 mit SQLite und Zeitzonendaten genügt für den Server. HTTP-Tests brauchen freie lokale Ports, Dateirechtetests ein normales POSIX-Benutzerkonto ohne Root-Rechte. Die Tests erzeugen temporäre Arbeitsdateien.
@@ -39,7 +41,7 @@ Für die optionalen Oberflächentests kommt Node.js hinzu. Die erste Zeile prüf
 ```sh
 node --test tests/planning.cjs tests/collection_place.cjs tests/*_rules.cjs
 node --test tests/*_dom.cjs
-node tests/product_browser.cjs --empty --table --writing --international
+node tests/product_browser.cjs --empty --table --leftover --writing --editing --international
 ```
 
 <details>
